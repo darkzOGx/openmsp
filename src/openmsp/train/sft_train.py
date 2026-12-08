@@ -379,7 +379,22 @@ def run_sft_training(
         args=sft_args,
         callbacks=[budget_cb, sync_cb],
     )
-    trainer.train(resume_from_checkpoint=str(resume_path) if resume_path else None)
+    try:
+        trainer.train(resume_from_checkpoint=str(resume_path) if resume_path else None)
+    except KeyError as exc:
+        if "'state1'" not in str(exc) or resume_path is None:
+            raise
+        opt_file = Path(resume_path) / "optimizer.pt"
+        if not opt_file.exists():
+            raise
+        backup = Path(resume_path) / "optimizer.pt.incompatible_bak"
+        opt_file.rename(backup)
+        print(
+            f"[WARN] Incompatible optimizer state in {resume_path} ({exc}); "
+            f"moved to {backup.name} and retrying checkpoint resume with fresh optimizer moments.",
+            flush=True,
+        )
+        trainer.train(resume_from_checkpoint=str(resume_path))
 
     global_step = int(getattr(trainer.state, "global_step", 0))
     summary["global_step"] = global_step

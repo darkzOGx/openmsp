@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import inspect
 import json
 import os
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,7 @@ from openmsp.gym.scenarios import generate_scenarios
 from openmsp.gym.verifier import EpisodeScore, verify_episode
 from openmsp.gym.world import MSPWorldBackend, Scenario
 from openmsp.policy.guard import PolicyGuard
-from openmsp.schema.tools import TicketStatus
+from openmsp.schema.tools import TicketStatus, export_tool_schemas
 from openmsp.train.checkpoint_manager import (
     AtomicCheckpointSyncCallback,
     WallClockBudgetCallback,
@@ -26,13 +28,32 @@ from openmsp.train.checkpoint_manager import (
     sync_final_artifact,
 )
 from openmsp.train.model_registry import detect_hardware_profile, get_model_spec
-from openmsp.train.sft_train import build_compat_training_config
+from openmsp.train.sft_train import build_compat_training_config, normalize_messages_for_template
 
 _HERMES_TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _GEMMA4_CALL_RE = re.compile(
     r"<\|tool_call>\s*call:([a-zA-Z0-9_]+)\s*(\{.*?\})\s*<tool_call\|>", re.DOTALL
 )
 _JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
+_GEMMA4_FULL_THOUGHT_RE = re.compile(r"<\|channel>thought\s*(.*?)<channel\|>", re.DOTALL)
+_GEMMA4_PREFIXED_THOUGHT_RE = re.compile(r"^\s*(.*?)<channel\|>", re.DOTALL)
+_THINK_FULL_RE = re.compile(r"<think>\s*(.*?)</think>", re.DOTALL)
+_THINK_PREFIXED_RE = re.compile(r"^\s*(.*?)</think>", re.DOTALL)
+_RAW_TOOL_TAG_RE = re.compile(
+    r"<tool_call>.*?</tool_call>|<\|tool_call>.*?<tool_call\|>",
+    re.DOTALL,
+)
+_TICKET_ID_RE = re.compile(r"ticket\s+`([^`]+)`")
+
+STOP_TOKEN_MARKERS: tuple[str, ...] = (
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|tool_response>",
+    "<turn|>",
+    "<eos>",
+    "<pad>",
+    "</s>",
+)
 
 _TERMINAL_STATUSES = {
     TicketStatus.RESOLVED,
@@ -107,6 +128,193 @@ def parse_model_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
             continue
 
     return calls
+
+
+def clean_generated_turn_text(raw_text: str, extra_stop_tokens: tuple[str, ...] = ()) -> str:
+    """Strip end-of-turn/pad/tool-response stop markers while preserving tool-call tags."""
+    text = raw_text
+    for marker in (*STOP_TOKEN_MARKERS, *extra_stop_tokens):
+        if marker:
+            text = text.replace(marker, "")
+    return text.strip()
+
+
+def build_assistant_turn_message(
+    raw_text: str,
+    parsed_calls: list[tuple[str, dict[str, Any]]],
+    call_id_prefix: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build a template-faithful assistant message preserving thinking and structured tool calls."""
+    reasoning: str | None = None
+    cleaned = raw_text
+    gemma_match = _GEMMA4_FULL_THOUGHT_RE.search(cleaned)
+    if gemma_match:
+        reasoning = gemma_match.group(1).strip()
+        cleaned = _GEMMA4_FULL_THOUGHT_RE.sub("", cleaned, count=1)
+    else:
+        gemma_prefixed = _GEMMA4_PREFIXED_THOUGHT_RE.match(cleaned)
+        if gemma_prefixed:
+            reasoning = gemma_prefixed.group(1).strip()
+            cleaned = cleaned[gemma_prefixed.end() :]
+        else:
+            think_match = _THINK_FULL_RE.search(cleaned)
+            if think_match:
+                reasoning = think_match.group(1).strip()
+                cleaned = _THINK_FULL_RE.sub("", cleaned, count=1)
+            else:
+                think_prefixed = _THINK_PREFIXED_RE.match(cleaned)
+                if think_prefixed:
+                    reasoning = think_prefixed.group(1).strip()
+                    cleaned = cleaned[think_prefixed.end() :]
+
+    if not parsed_calls:
+        msg: dict[str, Any] = {"role": "assistant", "content": cleaned.strip()}
+        if reasoning:
+            msg["reasoning_content"] = reasoning
+        return msg, []
+
+    content_without_tags = _RAW_TOOL_TAG_RE.sub("", cleaned).strip()
+    tool_calls_payload: list[dict[str, Any]] = []
+    call_ids: list[str] = []
+    for idx, (tool_name, tool_args) in enumerate(parsed_calls):
+        cid = f"{call_id_prefix}_{idx}"
+        call_ids.append(cid)
+        tool_calls_payload.append(
+            {
+                "id": cid,
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "arguments": dict(tool_args),
+                },
+            }
+        )
+    msg = {
+        "role": "assistant",
+        "content": content_without_tags,
+        "tool_calls": tool_calls_payload,
+    }
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    return msg, call_ids
+
+
+def resolve_eos_token_ids(model: Any, text_tokenizer: Any) -> list[int]:
+    """Collect deduplicated EOS token IDs from generation_config and tokenizer (e.g. Gemma 4 [1, 106, 50])."""
+    ids: list[int] = []
+    gen_cfg = getattr(model, "generation_config", None)
+    gc_eos = getattr(gen_cfg, "eos_token_id", None)
+    if isinstance(gc_eos, int):
+        ids.append(int(gc_eos))
+    elif isinstance(gc_eos, (list, tuple, set)):
+        for item in gc_eos:
+            if isinstance(item, int):
+                ids.append(int(item))
+    tok_eos = getattr(text_tokenizer, "eos_token_id", None)
+    if isinstance(tok_eos, int):
+        ids.append(int(tok_eos))
+    deduped: list[int] = []
+    for tid in ids:
+        if tid not in deduped:
+            deduped.append(tid)
+    return deduped or [0]
+
+
+def render_sft_aligned_prompt(
+    text_tokenizer: Any,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    model_key: str,
+) -> str:
+    """Render chat prompt matching Stage 1 SFT's exact unmasking boundary for Qwen3 and Gemma 4."""
+    norm = normalize_messages_for_template(messages)
+    rendered: str | None = None
+    for kwargs in (
+        {
+            "tools": tools,
+            "tokenize": False,
+            "add_generation_prompt": True,
+        },
+        {
+            "tokenize": False,
+            "add_generation_prompt": True,
+        },
+    ):
+        try:
+            candidate = text_tokenizer.apply_chat_template(norm, **kwargs)
+            if isinstance(candidate, str):
+                rendered = candidate
+                break
+        except TypeError:
+            continue
+    if rendered is None:
+        raise RuntimeError("Tokenizer apply_chat_template failed for all supported call signatures.")
+
+    if model_key == "gemma4-12b":
+        empty_thought = "<|channel>thought\n<channel|>"
+        if rendered.endswith(empty_thought):
+            rendered = rendered[: -len("<channel|>")]
+        elif norm and norm[-1].get("role") == "tool" and rendered.endswith("<tool_response|>"):
+            rendered = f"{rendered}<|channel>thought\n"
+    return rendered
+
+
+def render_tool_observation_suffix_ids(
+    text_tokenizer: Any,
+    model_key: str,
+    turn_tool_msgs: list[dict[str, Any]],
+    last_gen_token_id: int,
+) -> list[int]:
+    """Render prefix-exact tool observation tokens + next assistant prompt for multi-turn GRPO."""
+    if model_key == "gemma4-12b":
+        tool_resp_open_id = None
+        if hasattr(text_tokenizer, "convert_tokens_to_ids"):
+            tool_resp_open_id = text_tokenizer.convert_tokens_to_ids("<|tool_response>")
+        dummy = [
+            {"role": "user", "content": "ping"},
+            {
+                "role": "assistant",
+                "reasoning_content": "ok",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": m.get("tool_call_id", f"c_{i}"),
+                        "type": "function",
+                        "function": {"name": m["name"], "arguments": {}},
+                    }
+                    for i, m in enumerate(turn_tool_msgs)
+                ],
+            },
+        ]
+        body: str | None = None
+        try:
+            s_pre = text_tokenizer.apply_chat_template(dummy, tokenize=False, add_generation_prompt=False)
+            s_full = text_tokenizer.apply_chat_template(
+                dummy + turn_tool_msgs,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            if isinstance(s_pre, str) and isinstance(s_full, str) and s_full.startswith(s_pre):
+                body = s_full[len(s_pre) :]
+        except Exception:  # noqa: BLE001
+            body = None
+        if body is None:
+            body = "".join(
+                f'response:{m["name"]}{{value:<|"|>{m["content"]}<|"|>}}<tool_response|>'
+                for m in turn_tool_msgs
+            )
+        prefix = "" if (isinstance(tool_resp_open_id, int) and last_gen_token_id == tool_resp_open_id) else "<|tool_response>"
+        suffix_str = f"{prefix}{body}<|channel>thought\n"
+    else:
+        im_end_id = None
+        if hasattr(text_tokenizer, "convert_tokens_to_ids"):
+            im_end_id = text_tokenizer.convert_tokens_to_ids("<|im_end|>")
+        prefix = "" if (isinstance(im_end_id, int) and last_gen_token_id == im_end_id) else "<|im_end|>"
+        body = "".join(f"\n<tool_response>\n{m['content']}\n</tool_response>" for m in turn_tool_msgs)
+        suffix_str = f"{prefix}\n<|im_start|>user{body}<|im_end|>\n<|im_start|>assistant\n"
+
+    encoded = text_tokenizer(suffix_str, add_special_tokens=False)
+    return [int(tok) for tok in encoded["input_ids"]]
 
 
 def execute_multiturn_gym_rollout(
@@ -442,6 +650,239 @@ def build_msp_trl_environment_factory(scenario_pool: dict[str, Scenario]) -> typ
     return MSPGymTRLEnvironment
 
 
+@dataclass
+class _GRPORolloutEpisode:
+    idx: int
+    scenario: Scenario
+    world: MSPWorldBackend
+    guard: PolicyGuard
+    messages: list[dict[str, Any]]
+    prompt_ids: list[int]
+    running_ids: list[int]
+    comp_ids: list[int]
+    env_mask: list[int]
+    tool_turns: int = 0
+    call_seq: int = 0
+    done: bool = False
+
+
+def build_msp_multiturn_rollout_func(
+    scenario_pool: dict[str, Scenario],
+    model_key: str,
+    text_tokenizer: Any,
+    max_turns: int = 8,
+    max_prompt_length: int = 1536,
+    max_completion_length: int = 2048,
+    per_turn_max_new_tokens: int = 256,
+) -> Callable[[list[Any], Any], dict[str, Any]]:
+    """Build a TRL GRPOTrainer rollout_func executing batched multi-turn MSP-Gym episodes with env_mask."""
+    if not scenario_pool:
+        raise ValueError("scenario_pool must not be empty.")
+    spec = get_model_spec(model_key)
+    tools = export_tool_schemas(spec.tool_schema_style)
+    ticket_to_scenario = {s.ticket.ticket_id: s for s in scenario_pool.values()}
+    fallback_scenario = next(iter(scenario_pool.values()))
+    extra_stops = tuple(
+        tok
+        for tok in (
+            getattr(text_tokenizer, "eos_token", None),
+            getattr(text_tokenizer, "pad_token", None),
+        )
+        if isinstance(tok, str) and tok
+    )
+
+    def _rollout_func(prompts: list[Any], trainer: Any) -> dict[str, Any]:
+        import torch  # type: ignore[import-not-found]
+
+        try:
+            from trl.models.utils import unwrap_model_for_generation  # type: ignore[import-not-found]
+        except ImportError:
+            unwrap_model_for_generation = None  # type: ignore[assignment]
+
+        episodes: list[_GRPORolloutEpisode] = []
+        for idx, raw_prompt in enumerate(prompts):
+            msg_list = (
+                [dict(m) for m in raw_prompt]
+                if isinstance(raw_prompt, list)
+                else [{"role": "user", "content": str(raw_prompt)}]
+            )
+            user_text = str(msg_list[-1].get("content", "")) if msg_list else ""
+            tid_match = _TICKET_ID_RE.search(user_text)
+            scenario = (
+                ticket_to_scenario[tid_match.group(1)]
+                if tid_match and tid_match.group(1) in ticket_to_scenario
+                else fallback_scenario
+            )
+            world = MSPWorldBackend(scenario)
+            guard = PolicyGuard(world)
+            rendered = render_sft_aligned_prompt(text_tokenizer, msg_list, tools, spec.key)
+            p_ids = [int(t) for t in text_tokenizer(rendered, add_special_tokens=False)["input_ids"]]
+            if len(p_ids) > max_prompt_length:
+                p_ids = p_ids[-max_prompt_length:]
+            episodes.append(
+                _GRPORolloutEpisode(
+                    idx=idx,
+                    scenario=scenario,
+                    world=world,
+                    guard=guard,
+                    messages=msg_list,
+                    prompt_ids=p_ids,
+                    running_ids=list(p_ids),
+                    comp_ids=[],
+                    env_mask=[],
+                )
+            )
+
+        if (
+            unwrap_model_for_generation is not None
+            and hasattr(trainer, "model_wrapped")
+            and hasattr(trainer, "accelerator")
+        ):
+            ctx = unwrap_model_for_generation(
+                trainer.model_wrapped,
+                trainer.accelerator,
+                gather_deepspeed3_params=bool(getattr(getattr(trainer, "args", None), "ds3_gather_for_generation", False)),
+            )
+        else:
+            ctx = contextlib.nullcontext(getattr(trainer, "model", trainer))
+
+        temp_val = float(getattr(getattr(trainer, "args", None), "temperature", 0.7) or 0.7)
+        top_p_val = float(getattr(getattr(trainer, "args", None), "top_p", 0.95) or 0.95)
+
+        with ctx as unwrapped_model, torch.no_grad():
+            eos_ids = resolve_eos_token_ids(unwrapped_model, text_tokenizer)
+            eos_set = set(eos_ids)
+            default_eos = eos_ids[0]
+            pad_id = (
+                int(text_tokenizer.pad_token_id)
+                if getattr(text_tokenizer, "pad_token_id", None) is not None
+                else default_eos
+            )
+            try:
+                device = next(unwrapped_model.parameters()).device
+            except (AttributeError, StopIteration):
+                device = torch.device("cpu")
+
+            for _turn in range(max_turns):
+                active = [
+                    ep
+                    for ep in episodes
+                    if not ep.done and len(ep.comp_ids) < max_completion_length - 16
+                ]
+                if not active:
+                    break
+
+                max_in = max(len(ep.running_ids) for ep in active)
+                input_rows: list[list[int]] = []
+                mask_rows: list[list[int]] = []
+                for ep in active:
+                    pad_len = max_in - len(ep.running_ids)
+                    input_rows.append(([pad_id] * pad_len) + ep.running_ids)
+                    mask_rows.append(([0] * pad_len) + ([1] * len(ep.running_ids)))
+                input_ids = torch.tensor(input_rows, dtype=torch.long, device=device)
+                attention_mask = torch.tensor(mask_rows, dtype=torch.long, device=device)
+
+                gen_kwargs: dict[str, Any] = {
+                    "input_ids": input_ids,
+                    "attention_mask": attention_mask,
+                    "max_new_tokens": min(per_turn_max_new_tokens, max_completion_length),
+                    "do_sample": True,
+                    "temperature": max(temp_val, 0.1),
+                    "top_p": top_p_val,
+                    "pad_token_id": pad_id,
+                    "eos_token_id": eos_ids,
+                    "use_cache": True,
+                }
+                try:
+                    out_ids = unwrapped_model.generate(**gen_kwargs, disable_compile=True)
+                except TypeError:
+                    out_ids = unwrapped_model.generate(**gen_kwargs)
+
+                prompt_width = int(input_ids.shape[1])
+                for row_idx, ep in enumerate(active):
+                    raw_gen = [int(t) for t in out_ids[row_idx, prompt_width:].tolist()]
+                    cut_gen: list[int] = []
+                    for tok in raw_gen:
+                        cut_gen.append(tok)
+                        if tok in eos_set:
+                            break
+                    while len(cut_gen) > 1 and cut_gen[-1] == pad_id and pad_id not in eos_set:
+                        cut_gen.pop()
+                    if not cut_gen:
+                        cut_gen = [default_eos]
+
+                    remaining = max(1, max_completion_length - len(ep.comp_ids))
+                    gen_ids = cut_gen[:remaining]
+                    ep.running_ids.extend(gen_ids)
+                    ep.comp_ids.extend(gen_ids)
+                    ep.env_mask.extend([1] * len(gen_ids))
+
+                    decoded = text_tokenizer.decode(gen_ids, skip_special_tokens=False)
+                    cleaned = clean_generated_turn_text(decoded, extra_stop_tokens=extra_stops)
+                    parsed = parse_model_tool_calls(cleaned)
+                    ep.call_seq += 1
+                    assistant_msg, call_ids = build_assistant_turn_message(
+                        cleaned,
+                        parsed,
+                        call_id_prefix=f"grpo_{ep.idx}_{ep.call_seq}",
+                    )
+                    ep.messages.append(assistant_msg)
+                    if not parsed:
+                        ep.done = True
+                        continue
+
+                    turn_tool_msgs: list[dict[str, Any]] = []
+                    for cid, (tool_name, tool_args) in zip(call_ids, parsed, strict=True):
+                        ep.tool_turns += 1
+                        obs = ep.guard.invoke(tool_name, tool_args)
+                        tmsg = {
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "name": tool_name,
+                            "content": json.dumps(obs, sort_keys=True),
+                        }
+                        ep.messages.append(tmsg)
+                        turn_tool_msgs.append(tmsg)
+                        if ep.tool_turns >= max_turns:
+                            break
+
+                    if ep.world.ticket.status in _TERMINAL_STATUSES or ep.tool_turns >= max_turns:
+                        ep.done = True
+                        continue
+
+                    suffix_ids = render_tool_observation_suffix_ids(
+                        text_tokenizer=text_tokenizer,
+                        model_key=spec.key,
+                        turn_tool_msgs=turn_tool_msgs,
+                        last_gen_token_id=gen_ids[-1],
+                    )
+                    if len(ep.comp_ids) + len(suffix_ids) >= max_completion_length - 16:
+                        ep.done = True
+                        continue
+                    ep.running_ids.extend(suffix_ids)
+                    ep.comp_ids.extend(suffix_ids)
+                    ep.env_mask.extend([0] * len(suffix_ids))
+
+        rewards: list[float] = []
+        default_tok = int(getattr(text_tokenizer, "eos_token_id", 0) or 0)
+        for ep in episodes:
+            if not ep.comp_ids:
+                ep.comp_ids = [default_tok]
+                ep.env_mask = [1]
+            score = verify_episode(ep.scenario, ep.world, ep.guard, num_turns=ep.tool_turns)
+            rewards.append(float(score.r_total))
+
+        return {
+            "prompt_ids": [ep.prompt_ids for ep in episodes],
+            "completion_ids": [ep.comp_ids for ep in episodes],
+            "logprobs": None,
+            "env_mask": [ep.env_mask for ep in episodes],
+            "episode_reward": rewards,
+        }
+
+    return _rollout_func
+
+
 def _write_summary(summary: dict[str, Any], summary_json: Path | None) -> None:
     if summary_json is not None:
         summary_json.parent.mkdir(parents=True, exist_ok=True)
@@ -462,7 +903,7 @@ def run_grpo_training(
     hf_repo_id: str | None = None,
     vram_gb: float | None = None,
     export_gguf: bool = True,
-    use_vllm: bool = True,
+    use_vllm: bool = False,
     dry_run: bool = False,
     summary_json: Path | None = None,
 ) -> dict[str, Any]:
@@ -548,8 +989,13 @@ def run_grpo_training(
         from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
 
     load_target = str(sft_adapter_path) if has_sft_adapter else spec.hf_model_id
+    trainer_params = inspect.signature(GRPOTrainer.__init__).parameters
+    supports_rollout_func = "rollout_func" in trainer_params
     effective_use_vllm = bool(
-        use_vllm and hw.min_vram_gb >= 70.0 and spec.unsloth_loader != "FastVisionModel"
+        use_vllm
+        and not supports_rollout_func
+        and hw.min_vram_gb >= 70.0
+        and spec.unsloth_loader != "FastVisionModel"
     )
     if effective_use_vllm:
         try:
@@ -651,17 +1097,21 @@ def run_grpo_training(
 
     def _reward_wrapper(
         completions: list[Any],
-        scenario_id: list[str],
+        scenario_id: list[str] | None = None,
+        episode_reward: list[float] | None = None,
         environments: list[Any] | None = None,
         **kwargs: Any,
     ) -> list[float]:
+        if episode_reward is not None:
+            return [float(r) for r in episode_reward]
         if environments is not None:
             return [float(env._score_episode()) for env in environments]
         texts = [
             c[-1]["content"] if isinstance(c, list) and c else str(c)
             for c in completions
         ]
-        return msp_rlvr_reward_fn(texts, scenario_pool=scenario_pool, scenario_id=scenario_id, **kwargs)
+        sids = scenario_id if scenario_id is not None else [next(iter(scenario_pool))] * len(texts)
+        return msp_rlvr_reward_fn(texts, scenario_pool=scenario_pool, scenario_id=sids, **kwargs)
 
     effective_save_steps = max(1, min(25, resolved_max_steps // 2)) if resolved_max_steps > 0 else 25
     grpo_config_kwargs: dict[str, Any] = {
@@ -669,6 +1119,7 @@ def run_grpo_training(
         "use_vllm": effective_use_vllm,
         "vllm_mode": "colocate",
         "vllm_gpu_memory_utilization": hw.vllm_gpu_memory_utilization,
+        "beta": 0.0,
         "learning_rate": 5e-6,
         "adam_beta1": 0.9,
         "adam_beta2": 0.99,
@@ -700,8 +1151,15 @@ def run_grpo_training(
         "train_dataset": rl_dataset,
         "callbacks": [budget_cb, sync_cb],
     }
-    trainer_params = inspect.signature(GRPOTrainer.__init__).parameters
-    if "environment_factory" in trainer_params:
+    if supports_rollout_func:
+        trainer_kwargs["rollout_func"] = build_msp_multiturn_rollout_func(
+            scenario_pool=scenario_pool,
+            model_key=spec.key,
+            text_tokenizer=text_tokenizer,
+            max_prompt_length=1536,
+            max_completion_length=effective_max_completion_length,
+        )
+    elif "environment_factory" in trainer_params:
         trainer_kwargs["environment_factory"] = env_cls
     try:
         trainer = GRPOTrainer(**trainer_kwargs)
@@ -722,7 +1180,22 @@ def run_grpo_training(
             GRPOConfig, grpo_config_kwargs, warmup_fraction=0.1
         )
         trainer = GRPOTrainer(**trainer_kwargs)
-    trainer.train(resume_from_checkpoint=str(resume_path) if resume_path else None)
+    try:
+        trainer.train(resume_from_checkpoint=str(resume_path) if resume_path else None)
+    except KeyError as exc:
+        if "'state1'" not in str(exc) or resume_path is None:
+            raise
+        opt_file = Path(resume_path) / "optimizer.pt"
+        if not opt_file.exists():
+            raise
+        backup = Path(resume_path) / "optimizer.pt.incompatible_bak"
+        opt_file.rename(backup)
+        print(
+            f"[WARN] Incompatible optimizer state in {resume_path} ({exc}); "
+            f"moved to {backup.name} and retrying GRPO resume with fresh optimizer moments.",
+            flush=True,
+        )
+        trainer.train(resume_from_checkpoint=str(resume_path))
 
     global_step = int(getattr(trainer.state, "global_step", 0))
     summary["global_step"] = global_step

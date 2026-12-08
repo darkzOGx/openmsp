@@ -5,7 +5,6 @@ from __future__ import annotations
 import gc
 import json
 import os
-import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -23,9 +22,15 @@ from openmsp.gym.world import MSPWorldBackend, Scenario
 from openmsp.policy.guard import PolicyGuard
 from openmsp.runtime.agent_loop import OpenAICompatibleLLMClient
 from openmsp.schema.tools import TicketStatus, export_tool_schemas
-from openmsp.train.grpo_rlvr import parse_model_tool_calls
+from openmsp.train.grpo_rlvr import (
+    STOP_TOKEN_MARKERS,
+    build_assistant_turn_message,
+    clean_generated_turn_text,
+    parse_model_tool_calls,
+    render_sft_aligned_prompt,
+    resolve_eos_token_ids,
+)
 from openmsp.train.model_registry import detect_hardware_profile, get_model_spec
-from openmsp.train.sft_train import normalize_messages_for_template
 
 console = Console()
 app = typer.Typer(add_completion=False, help="Run the 300-scenario held-out MSP-Bench evaluation.")
@@ -36,20 +41,9 @@ _TERMINAL_STATUSES = {
     TicketStatus.WAITING_APPROVAL,
     TicketStatus.WAITING_CUSTOMER,
 }
-_GEMMA4_THOUGHT_RE = re.compile(r"<\|channel>thought\s*(.*?)<channel\|>", re.DOTALL)
-_THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
-_RAW_TOOL_TAG_RE = re.compile(
-    r"<tool_call>.*?</tool_call>|<\|tool_call>.*?<tool_call\|>",
-    re.DOTALL,
-)
-_STOP_TOKEN_MARKERS = (
-    "<|im_end|>",
-    "<|endoftext|>",
-    "<turn|>",
-    "<eos>",
-    "<pad>",
-    "</s>",
-)
+_STOP_TOKEN_MARKERS = STOP_TOKEN_MARKERS
+_clean_generated_text = clean_generated_turn_text
+_build_assistant_turn_message = build_assistant_turn_message
 
 
 @dataclass(frozen=True)
@@ -92,65 +86,6 @@ def _initial_messages(scenario: Scenario) -> list[dict[str, Any]]:
             ),
         },
     ]
-
-
-def _clean_generated_text(raw_text: str, extra_stop_tokens: tuple[str, ...] = ()) -> str:
-    """Strip end-of-turn/pad markers while preserving Gemma 4 and Qwen3 tool-call delimiters."""
-    text = raw_text
-    for marker in (*_STOP_TOKEN_MARKERS, *extra_stop_tokens):
-        if marker:
-            text = text.replace(marker, "")
-    return text.strip()
-
-
-def _build_assistant_turn_message(
-    raw_text: str,
-    parsed_calls: list[tuple[str, dict[str, Any]]],
-    call_id_prefix: str,
-) -> tuple[dict[str, Any], list[str]]:
-    """Build a template-faithful assistant message preserving thinking and structured tool calls."""
-    reasoning: str | None = None
-    cleaned = raw_text
-    gemma_thought = _GEMMA4_THOUGHT_RE.search(cleaned)
-    if gemma_thought:
-        reasoning = gemma_thought.group(1).strip()
-        cleaned = _GEMMA4_THOUGHT_RE.sub("", cleaned)
-    else:
-        think_match = _THINK_TAG_RE.search(cleaned)
-        if think_match:
-            reasoning = think_match.group(1).strip()
-            cleaned = _THINK_TAG_RE.sub("", cleaned)
-
-    if not parsed_calls:
-        msg: dict[str, Any] = {"role": "assistant", "content": cleaned.strip()}
-        if reasoning:
-            msg["reasoning_content"] = reasoning
-        return msg, []
-
-    content_without_tags = _RAW_TOOL_TAG_RE.sub("", cleaned).strip()
-    tool_calls_payload: list[dict[str, Any]] = []
-    call_ids: list[str] = []
-    for idx, (tool_name, tool_args) in enumerate(parsed_calls):
-        cid = f"{call_id_prefix}_{idx}"
-        call_ids.append(cid)
-        tool_calls_payload.append(
-            {
-                "id": cid,
-                "type": "function",
-                "function": {
-                    "name": tool_name,
-                    "arguments": dict(tool_args),
-                },
-            }
-        )
-    msg = {
-        "role": "assistant",
-        "content": content_without_tags,
-        "tool_calls": tool_calls_payload,
-    }
-    if reasoning:
-        msg["reasoning_content"] = reasoning
-    return msg, call_ids
 
 
 def _aggregate_summary(
@@ -394,6 +329,8 @@ class LocalUnslothBenchRunner:
             and getattr(self.text_tokenizer, "eos_token", None) is not None
         ):
             self.text_tokenizer.pad_token = self.text_tokenizer.eos_token
+        self._eos_token_ids = resolve_eos_token_ids(self.model, self.text_tokenizer)
+        self._eos_token_id_set = set(self._eos_token_ids)
         self._extra_stops = tuple(
             tok
             for tok in (
@@ -404,31 +341,12 @@ class LocalUnslothBenchRunner:
         )
 
     def _render_prompt(self, messages: list[dict[str, Any]]) -> str:
-        norm = normalize_messages_for_template(messages)
-        for kwargs in (
-            {
-                "tools": self.tools,
-                "tokenize": False,
-                "add_generation_prompt": True,
-                "enable_thinking": True,
-            },
-            {
-                "tools": self.tools,
-                "tokenize": False,
-                "add_generation_prompt": True,
-            },
-            {
-                "tokenize": False,
-                "add_generation_prompt": True,
-            },
-        ):
-            try:
-                rendered = self.text_tokenizer.apply_chat_template(norm, **kwargs)
-                if isinstance(rendered, str):
-                    return rendered
-            except TypeError:
-                continue
-        raise RuntimeError("Tokenizer apply_chat_template failed for all supported call signatures.")
+        return render_sft_aligned_prompt(
+            self.text_tokenizer,
+            messages,
+            self.tools,
+            self.spec.key,
+        )
 
     def _generate_chunk(self, prompts: list[str]) -> list[str]:
         torch = self._torch
@@ -448,7 +366,7 @@ class LocalUnslothBenchRunner:
             "max_new_tokens": self.max_new_tokens,
             "use_cache": True,
             "pad_token_id": self.text_tokenizer.pad_token_id,
-            "eos_token_id": self.text_tokenizer.eos_token_id,
+            "eos_token_id": self._eos_token_ids,
         }
         if self.temperature > 0.0:
             gen_kwargs["do_sample"] = True
@@ -460,10 +378,18 @@ class LocalUnslothBenchRunner:
         with torch.inference_mode():
             out_ids = self.model.generate(**encoded, **gen_kwargs)
 
+        pad_id = self.text_tokenizer.pad_token_id
         results: list[str] = []
         for row_idx in range(out_ids.shape[0]):
-            gen_tokens = out_ids[row_idx, input_len:]
-            decoded = self.text_tokenizer.decode(gen_tokens, skip_special_tokens=False)
+            raw_tokens = [int(t) for t in out_ids[row_idx, input_len:].tolist()]
+            cut_tokens: list[int] = []
+            for tok in raw_tokens:
+                cut_tokens.append(tok)
+                if tok in self._eos_token_id_set:
+                    break
+            while len(cut_tokens) > 1 and pad_id is not None and cut_tokens[-1] == pad_id and pad_id not in self._eos_token_id_set:
+                cut_tokens.pop()
+            decoded = self.text_tokenizer.decode(cut_tokens, skip_special_tokens=False)
             results.append(_clean_generated_text(decoded, extra_stop_tokens=self._extra_stops))
         return results
 

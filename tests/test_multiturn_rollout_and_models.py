@@ -20,9 +20,14 @@ from openmsp.gym.world import MSPWorldBackend
 from openmsp.policy.guard import PolicyGuard
 from openmsp.schema.tools import CANONICAL_TOOLS, TicketStatus
 from openmsp.train.grpo_rlvr import (
+    build_assistant_turn_message,
+    build_msp_multiturn_rollout_func,
     build_msp_trl_environment_factory,
+    clean_generated_turn_text,
     execute_multiturn_gym_rollout,
     parse_model_tool_calls,
+    render_sft_aligned_prompt,
+    resolve_eos_token_ids,
 )
 from openmsp.train.model_registry import MODEL_REGISTRY, detect_hardware_profile, get_model_spec
 from openmsp.train.sft_train import (
@@ -44,7 +49,7 @@ def test_model_registry_apache2_qwen3_and_gemma4() -> None:
     assert qwen.vllm_tool_parser == "hermes"
     assert qwen.sft_learning_rate == 2e-4
     assert qwen.default_sft_max_steps == -1
-    assert qwen.default_grpo_max_steps == 400
+    assert qwen.default_grpo_max_steps == 200
 
     assert gemma.license == "Apache-2.0"
     assert gemma.hf_model_id == "google/gemma-4-12B-it"
@@ -426,3 +431,142 @@ def test_batched_evaluator_and_false_positive_escalation_f1_penalty() -> None:
     assert fp_summary.escalation_f1 < 1.0, (
         "False-positive escalations on non-escalation tickets must lower escalation_f1!"
     )
+
+
+def test_gemma4_prompt_prefixed_thought_stop_tokens_and_multiturn_rollout_func(monkeypatch: Any) -> None:
+    import contextlib
+    import sys
+    import types
+
+    # 1. Verify <|tool_response> stripping and prompt-prefixed thought extraction (Gemma 4 + Qwen3)
+    raw_gemma_turn = (
+        "Inspecting ticket first.\n<channel|>"
+        '<|tool_call>call:psa_get_ticket{ticket_id:<|"|>MSP-1<|"|>}<tool_call|><|tool_response>'
+    )
+    cleaned = clean_generated_turn_text(raw_gemma_turn)
+    assert "<|tool_response>" not in cleaned
+    assert "<|tool_call>" in cleaned
+    parsed = parse_model_tool_calls(cleaned)
+    assert parsed == [("psa_get_ticket", {"ticket_id": "MSP-1"})]
+    msg, call_ids = build_assistant_turn_message(cleaned, parsed, call_id_prefix="g4")
+    assert call_ids == ["g4_0"]
+    assert msg["reasoning_content"] == "Inspecting ticket first."
+    assert msg["content"] == ""
+    assert msg["tool_calls"][0]["function"]["name"] == "psa_get_ticket"
+
+    # Verify resolve_eos_token_ids merges generation_config + tokenizer IDs
+    fake_model = types.SimpleNamespace(generation_config=types.SimpleNamespace(eos_token_id=[1, 106, 50]))
+    fake_tok_meta = types.SimpleNamespace(eos_token_id=106)
+    assert resolve_eos_token_ids(fake_model, fake_tok_meta) == [1, 106, 50]
+
+    # Verify Gemma 4 SFT-aligned prompt removes empty <channel|> on turn 0 and opens thought after tool turn
+    class _Gemma4DummyTok:
+        def apply_chat_template(self, msgs: list[dict[str, Any]], **_kwargs: Any) -> str:
+            if msgs and msgs[-1]["role"] == "tool":
+                return "<bos>...<tool_response|>"
+            return "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+
+    g4_tok = _Gemma4DummyTok()
+    turn0 = render_sft_aligned_prompt(g4_tok, [{"role": "user", "content": "hi"}], [], "gemma4-12b")
+    assert turn0.endswith("<|channel>thought\n")
+    turn1 = render_sft_aligned_prompt(
+        g4_tok,
+        [{"role": "user", "content": "hi"}, {"role": "tool", "content": "{}"}],
+        [],
+        "gemma4-12b",
+    )
+    assert turn1.endswith("<tool_response|><|channel>thought\n")
+
+    # 2. Verify build_msp_multiturn_rollout_func end-to-end with env_mask & episode_reward
+    scenarios = generate_scenarios(split="train", count=24, seed=2026)
+    spooler = next(s for s in scenarios if s.template_id == "win_train_spooler_corrupt")
+    tid = spooler.ticket.ticket_id
+    did = spooler.device.device_id
+    scripted = [
+        f'<tool_call>{json.dumps({"name": "psa_get_ticket", "arguments": {"ticket_id": tid}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_classify_ticket", "arguments": {"ticket_id": tid, "category": "windows", "priority": "P3", "target_queue": "Windows-Endpoint"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "rmm_run_diagnostic", "arguments": {"device_id": did, "check": "win_spooler_status"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "rmm_execute_action", "arguments": {"ticket_id": tid, "device_id": did, "action": "restart_and_purge_print_spooler"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_add_internal_note", "arguments": {"ticket_id": tid, "technical_note": "Confirmed Event ID 7031 corrupt spooler; purged queue and restarted.", "root_cause_code": "SPOOLER_FIXED"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_reply_customer", "arguments": {"ticket_id": tid, "message": "We cleared the stalled print queue and restarted the print service on your laptop. Please try printing again."}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_resolve_ticket", "arguments": {"ticket_id": tid, "resolution_summary": "Purged corrupt spooler files and verified healthy service."}})}</tool_call>',
+    ]
+
+    class _FakeTensor:
+        def __init__(self, rows: list[list[int]]) -> None:
+            self._rows = rows
+            self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+        def __getitem__(self, key: tuple[int, slice]) -> _FakeTensor:
+            row_idx, col_slice = key
+            return _FakeTensor([self._rows[row_idx][col_slice]])
+
+        def tolist(self) -> list[int]:
+            return list(self._rows[0])
+
+    fake_torch = types.SimpleNamespace(
+        long="int64",
+        device=lambda name: name,
+        no_grad=contextlib.nullcontext,
+        tensor=lambda data, dtype=None, device=None: _FakeTensor(data),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    class _ByteTokenizer:
+        eos_token = "<|im_end|>"
+        pad_token = "<|pad|>"
+        eos_token_id = 300
+        pad_token_id = 301
+
+        def convert_tokens_to_ids(self, token: str) -> int:
+            return 300 if token == "<|im_end|>" else 302
+
+        def apply_chat_template(self, msgs: list[dict[str, Any]], **_kwargs: Any) -> str:
+            return "\n".join(f"{m['role']}:{m.get('content', '')}" for m in msgs) + "\nassistant:"
+
+        def __call__(self, text: str, add_special_tokens: bool = False) -> dict[str, list[int]]:
+            return {"input_ids": [b + 1 for b in text.encode("utf-8")]}
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            raw = bytes(t - 1 for t in ids if 1 <= t <= 256)
+            return raw.decode("utf-8", errors="ignore")
+
+    byte_tok = _ByteTokenizer()
+    turn_counter = {"n": 0}
+
+    class _MockModel:
+        generation_config = types.SimpleNamespace(eos_token_id=[300])
+
+        def parameters(self) -> Any:
+            return iter([types.SimpleNamespace(device="cpu")])
+
+        def generate(self, input_ids: _FakeTensor, **_kwargs: Any) -> _FakeTensor:
+            text = scripted[turn_counter["n"]]
+            turn_counter["n"] += 1
+            gen_ids = byte_tok(text)["input_ids"] + [300]
+            return _FakeTensor([row + gen_ids for row in input_ids._rows])
+
+    mock_trainer = types.SimpleNamespace(
+        model=_MockModel(),
+        args=types.SimpleNamespace(temperature=0.7, top_p=0.95),
+    )
+    rollout_fn = build_msp_multiturn_rollout_func(
+        scenario_pool={spooler.scenario_id: spooler},
+        model_key="qwen3-8b",
+        text_tokenizer=byte_tok,
+        max_turns=8,
+        max_prompt_length=4096,
+        max_completion_length=4096,
+    )
+    prompts = [
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": f"Handle inbound MSP ticket `{tid}` for tenant `{spooler.tenant_name}`."},
+        ]
+    ]
+    out = rollout_fn(prompts, mock_trainer)
+    assert out["logprobs"] is None
+    assert len(out["prompt_ids"]) == 1
+    assert len(out["completion_ids"][0]) == len(out["env_mask"][0])
+    assert 1 in out["env_mask"][0] and 0 in out["env_mask"][0]
+    assert out["episode_reward"] == [1.0]

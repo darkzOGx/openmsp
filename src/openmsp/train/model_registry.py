@@ -22,7 +22,7 @@ class ModelSpec:
     sft_learning_rate: float = 2e-4
     sft_max_grad_norm: float = 1.0
     default_sft_max_steps: int = -1
-    default_grpo_max_steps: int = 400
+    default_grpo_max_steps: int = 200
 
 
 @dataclass(frozen=True)

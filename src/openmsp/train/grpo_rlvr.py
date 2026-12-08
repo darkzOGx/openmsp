@@ -41,6 +41,33 @@ _TERMINAL_STATUSES = {
 }
 
 
+_GEMMA4_STR_RE = re.compile(r'<\|"\|>(.*?)<\|"\|>', re.DOTALL)
+_GEMMA4_BARE_KEY_RE = re.compile(
+    r'("(?:\\.|[^"\\])*")|([{\[,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:'
+)
+
+
+def _parse_gemma4_args(raw_body: str) -> dict[str, Any] | None:
+    """Parse either JSON-object args or Gemma 4 native {key:<|"|>val<|"|>} argument syntax."""
+    try:
+        parsed = json.loads(raw_body)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    converted = _GEMMA4_STR_RE.sub(lambda m: json.dumps(m.group(1)), raw_body)
+    converted = _GEMMA4_BARE_KEY_RE.sub(
+        lambda m: m.group(1) if m.group(1) else f'{m.group(2)}"{m.group(3)}":',
+        converted,
+    )
+    try:
+        parsed = json.loads(converted)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
 def parse_model_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
     """Parse tool invocations from Qwen3 Hermes (<tool_call>) or Gemma 4 native/JSON outputs."""
     calls: list[tuple[str, dict[str, Any]]] = []
@@ -63,12 +90,9 @@ def parse_model_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
     for match in _GEMMA4_CALL_RE.finditer(text):
         tool_name = match.group(1)
         raw_json = match.group(2)
-        try:
-            arguments = json.loads(raw_json)
-            if isinstance(arguments, dict):
-                calls.append((tool_name, arguments))
-        except json.JSONDecodeError:
-            continue
+        arguments = _parse_gemma4_args(raw_json)
+        if arguments is not None:
+            calls.append((tool_name, arguments))
 
     if calls:
         return calls

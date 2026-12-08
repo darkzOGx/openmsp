@@ -75,6 +75,21 @@ def test_parse_tool_calls_hermes_and_gemma4_formats() -> None:
         ("rmm_run_diagnostic", {"device_id": "WIN-0001", "check": "win_spooler_status"})
     ]
 
+    gemma_native_text = (
+        '<|tool_call>call:psa_add_internal_note{root_cause_code:<|"|>SPOOLER:FIXED<|"|>,'
+        'technical_note:<|"|>Event ID: 7031 cleared<|"|>,ticket_id:<|"|>MSP-001<|"|>}<tool_call|>'
+    )
+    assert parse_model_tool_calls(gemma_native_text) == [
+        (
+            "psa_add_internal_note",
+            {
+                "root_cause_code": "SPOOLER:FIXED",
+                "technical_note": "Event ID: 7031 cleared",
+                "ticket_id": "MSP-001",
+            },
+        )
+    ]
+
 
 def test_sft_assistant_only_loss_masking_and_dry_run(tmp_path: Path) -> None:
     msgs = [
@@ -143,6 +158,10 @@ def test_normalize_messages_and_stepwise_sft_tokenization() -> None:
     assert "tool_calls" not in normalized[0]
     assert "tool_call_id" not in normalized[1]
     assistant_with_calls = next(m for m in normalized if m.get("tool_calls"))
+    assert assistant_with_calls["reasoning_content"]
+    assert "<think>" not in assistant_with_calls["content"]
+    assert normalized[-1]["role"] == "assistant"
+    assert normalized[-1]["reasoning_content"]
     fn_args = assistant_with_calls["tool_calls"][0]["function"]["arguments"]
     assert isinstance(fn_args, dict)
     assert all(v is not None for v in fn_args.values())

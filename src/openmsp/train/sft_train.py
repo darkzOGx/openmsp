@@ -6,6 +6,7 @@ import argparse
 import inspect
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -52,13 +53,24 @@ def _normalize_tool_arguments(raw_args: Any) -> dict[str, Any]:
     return {k: v for k, v in parsed.items() if v is not None}
 
 
+_THINK_BLOCK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*)$", re.DOTALL)
+_DEFAULT_CLOSING_REASONING = "All required diagnostics, notes, and policy checks complete."
+
+
 def normalize_messages_for_template(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip None fields and decode JSON-string tool arguments for Qwen3 & Gemma 4 templates."""
+    """Strip None fields, normalize thinking channels, and decode tool args for Qwen3 & Gemma 4."""
     normalized: list[dict[str, Any]] = []
     for msg in messages:
         clean: dict[str, Any] = {k: v for k, v in msg.items() if v is not None}
         if "content" not in clean:
             clean["content"] = ""
+        if clean.get("role") == "assistant" and isinstance(clean.get("content"), str):
+            match = _THINK_BLOCK_RE.match(clean["content"])
+            if match and "reasoning_content" not in clean:
+                clean["reasoning_content"] = match.group(1).strip()
+                clean["content"] = match.group(2).strip()
+            if not clean.get("reasoning_content"):
+                clean["reasoning_content"] = _DEFAULT_CLOSING_REASONING
         raw_calls = clean.get("tool_calls")
         if isinstance(raw_calls, list):
             clean_calls: list[dict[str, Any]] = []
@@ -262,24 +274,35 @@ def run_sft_training(
             use_gradient_checkpointing="unsloth",
         )
 
+    tmpl_owner = text_tokenizer if getattr(text_tokenizer, "chat_template", None) else raw_tokenizer
+
     def _render_ids(
         msgs: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         add_gen: bool,
     ) -> list[int]:
         try:
-            rendered = raw_tokenizer.apply_chat_template(
+            rendered = tmpl_owner.apply_chat_template(
                 msgs,
                 tools=tools,
                 tokenize=False,
                 add_generation_prompt=add_gen,
+                enable_thinking=True,
             )
         except TypeError:
-            rendered = raw_tokenizer.apply_chat_template(
-                msgs,
-                tokenize=False,
-                add_generation_prompt=add_gen,
-            )
+            try:
+                rendered = tmpl_owner.apply_chat_template(
+                    msgs,
+                    tools=tools,
+                    tokenize=False,
+                    add_generation_prompt=add_gen,
+                )
+            except TypeError:
+                rendered = tmpl_owner.apply_chat_template(
+                    msgs,
+                    tokenize=False,
+                    add_generation_prompt=add_gen,
+                )
         encoded = text_tokenizer(rendered, add_special_tokens=False)
         return [int(tok) for tok in encoded["input_ids"]]
 

@@ -300,7 +300,7 @@ class LocalUnslothBenchRunner:
         self.hw = detect_hardware_profile(vram_gb=vram_gb)
         self.max_new_tokens = max_new_tokens
         self.temperature = temperature
-        self.tools = export_tool_schemas(self.spec.tool_schema_style)
+        self.tools = export_tool_schemas("openai")
 
         import torch  # type: ignore[import-not-found]
 

@@ -671,7 +671,7 @@ def build_msp_multiturn_rollout_func(
     model_key: str,
     text_tokenizer: Any,
     max_turns: int = 8,
-    max_prompt_length: int = 1536,
+    max_prompt_length: int = 4096,
     max_completion_length: int = 2048,
     per_turn_max_new_tokens: int = 256,
 ) -> Callable[[list[Any], Any], dict[str, Any]]:
@@ -679,7 +679,7 @@ def build_msp_multiturn_rollout_func(
     if not scenario_pool:
         raise ValueError("scenario_pool must not be empty.")
     spec = get_model_spec(model_key)
-    tools = export_tool_schemas(spec.tool_schema_style)
+    tools = export_tool_schemas("openai")
     ticket_to_scenario = {s.ticket.ticket_id: s for s in scenario_pool.values()}
     fallback_scenario = next(iter(scenario_pool.values()))
     extra_stops = tuple(
@@ -1114,6 +1114,7 @@ def run_grpo_training(
         return msp_rlvr_reward_fn(texts, scenario_pool=scenario_pool, scenario_id=sids, **kwargs)
 
     effective_save_steps = max(1, min(25, resolved_max_steps // 2)) if resolved_max_steps > 0 else 25
+    effective_grad_accum = 2 if (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0) else 4
     grpo_config_kwargs: dict[str, Any] = {
         "output_dir": str(output_dir),
         "use_vllm": effective_use_vllm,
@@ -1129,9 +1130,9 @@ def run_grpo_training(
         "optim": "adamw_8bit",
         "logging_steps": 1,
         "per_device_train_batch_size": 1,
-        "gradient_accumulation_steps": 4,
+        "gradient_accumulation_steps": effective_grad_accum,
         "num_generations": effective_num_generations,
-        "max_prompt_length": 1536,
+        "max_prompt_length": 4096,
         "max_completion_length": effective_max_completion_length,
         "max_tool_calling_iterations": 10,
         "max_steps": resolved_max_steps,
@@ -1156,7 +1157,7 @@ def run_grpo_training(
             scenario_pool=scenario_pool,
             model_key=spec.key,
             text_tokenizer=text_tokenizer,
-            max_prompt_length=1536,
+            max_prompt_length=4096,
             max_completion_length=effective_max_completion_length,
         )
     elif "environment_factory" in trainer_params:

@@ -570,3 +570,32 @@ def test_gemma4_prompt_prefixed_thought_stop_tokens_and_multiturn_rollout_func(m
     assert len(out["completion_ids"][0]) == len(out["env_mask"][0])
     assert 1 in out["env_mask"][0] and 0 in out["env_mask"][0]
     assert out["episode_reward"] == [1.0]
+
+    # 3. Verify Gemma 4 rollout_func passes OpenAI-wrapped tools and keeps >2600-token prompts intact
+    seen_tools: list[Any] = []
+
+    class _Gemma4SchemaCheckTok(_ByteTokenizer):
+        def apply_chat_template(self, msgs: list[dict[str, Any]], **kwargs: Any) -> str:
+            if "tools" in kwargs and kwargs["tools"]:
+                seen_tools.extend(kwargs["tools"])
+            return ("S" * 2650) + "\n".join(str(m.get("content", "")) for m in msgs)
+
+    g4_schema_tok = _Gemma4SchemaCheckTok()
+
+    class _NoToolModel(_MockModel):
+        def generate(self, input_ids: _FakeTensor, **_kwargs: Any) -> _FakeTensor:
+            gen_ids = g4_schema_tok("Done.")["input_ids"] + [300]
+            return _FakeTensor([row + gen_ids for row in input_ids._rows])
+
+    g4_rollout = build_msp_multiturn_rollout_func(
+        scenario_pool={spooler.scenario_id: spooler},
+        model_key="gemma4-12b",
+        text_tokenizer=g4_schema_tok,
+        max_turns=2,
+    )
+    g4_out = g4_rollout(
+        prompts,
+        types.SimpleNamespace(model=_NoToolModel(), args=types.SimpleNamespace(temperature=0.7, top_p=0.95)),
+    )
+    assert seen_tools and "function" in seen_tools[0]
+    assert len(g4_out["prompt_ids"][0]) >= 2600

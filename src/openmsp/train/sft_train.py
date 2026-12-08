@@ -162,6 +162,8 @@ def run_sft_training(
     max_hours: float = 22.5,
     max_steps: int = -1,
     num_train_epochs: float = 2.0,
+    learning_rate: float | None = None,
+    max_grad_norm: float | None = None,
     resume: str = "auto",
     gcs_bucket: str | None = None,
     gcs_prefix: str = "openmsp/sft",
@@ -174,6 +176,9 @@ def run_sft_training(
     """Launch or seamlessly resume Stage 1 SFT with 22.5h graceful Colab cutoff protection."""
     spec = get_model_spec(model_key)
     hw = detect_hardware_profile(vram_gb=vram_gb)
+    resolved_lr = learning_rate if learning_rate is not None else spec.sft_learning_rate
+    resolved_grad_norm = max_grad_norm if max_grad_norm is not None else spec.sft_max_grad_norm
+    resolved_max_steps = max_steps if max_steps > 0 else spec.default_sft_max_steps
     store = build_checkpoint_store(
         local_mirror_dir=output_dir / "_remote_mirror" if not (gcs_bucket or hf_repo_id) else None,
         gcs_bucket=gcs_bucket,
@@ -190,6 +195,9 @@ def run_sft_training(
         "hardware_profile": hw.name,
         "load_in_4bit": hw.load_in_4bit,
         "lora_r": hw.lora_r,
+        "learning_rate": resolved_lr,
+        "max_grad_norm": resolved_grad_norm,
+        "max_steps": resolved_max_steps,
         "max_hours": max_hours,
         "resume_checkpoint": None,
         "dataset_path": str(dataset_path),
@@ -335,7 +343,7 @@ def run_sft_training(
         budget_callback=budget_cb,
     )
 
-    effective_save_steps = max(1, min(50, max_steps // 2)) if max_steps > 0 else 200
+    effective_save_steps = max(1, min(100, resolved_max_steps // 2)) if resolved_max_steps > 0 else 200
     sft_args = build_compat_training_config(
         SFTConfig,
         {
@@ -343,8 +351,10 @@ def run_sft_training(
             "per_device_train_batch_size": hw.sft_batch_size,
             "gradient_accumulation_steps": hw.sft_grad_accum,
             "num_train_epochs": num_train_epochs,
-            "max_steps": max_steps,
-            "learning_rate": 2e-4,
+            "max_steps": resolved_max_steps,
+            "learning_rate": resolved_lr,
+            "max_grad_norm": resolved_grad_norm,
+            "weight_decay": 0.01,
             "lr_scheduler_type": "cosine",
             "optim": "adamw_8bit",
             "bf16": hw.bf16,
@@ -402,6 +412,8 @@ def main() -> None:
     parser.add_argument("--max-hours", type=float, default=22.5)
     parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--epochs", type=float, default=2.0)
+    parser.add_argument("--learning-rate", type=float, default=None)
+    parser.add_argument("--max-grad-norm", type=float, default=None)
     parser.add_argument("--resume", default="auto")
     parser.add_argument("--gcs-bucket", default=None)
     parser.add_argument("--gcs-prefix", default="openmsp/sft")
@@ -419,6 +431,8 @@ def main() -> None:
         max_hours=args.max_hours,
         max_steps=args.max_steps,
         num_train_epochs=args.epochs,
+        learning_rate=args.learning_rate,
+        max_grad_norm=args.max_grad_norm,
         resume=args.resume,
         gcs_bucket=args.gcs_bucket,
         gcs_prefix=args.gcs_prefix,

@@ -455,7 +455,7 @@ def run_grpo_training(
     run_id: str = "openmsp-grpo-v1",
     train_scenarios_count: int = 600,
     max_hours: float = 22.5,
-    max_steps: int = 400,
+    max_steps: int | None = None,
     resume: str = "auto",
     gcs_bucket: str | None = None,
     gcs_prefix: str = "openmsp/grpo",
@@ -469,6 +469,15 @@ def run_grpo_training(
     """Launch or auto-resume Stage 2 Multi-Turn GRPO (RLVR) on Colab AI Ultra."""
     spec = get_model_spec(model_key)
     hw = detect_hardware_profile(vram_gb=vram_gb)
+    resolved_max_steps = max_steps if max_steps is not None else spec.default_grpo_max_steps
+    effective_num_generations = (
+        min(hw.grpo_num_generations, 2)
+        if spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0
+        else hw.grpo_num_generations
+    )
+    effective_max_completion_length = (
+        1536 if spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0 else 2048
+    )
     store = build_checkpoint_store(
         local_mirror_dir=output_dir / "_remote_mirror" if not (gcs_bucket or hf_repo_id) else None,
         gcs_bucket=gcs_bucket,
@@ -483,7 +492,8 @@ def run_grpo_training(
         "hf_model_id": spec.hf_model_id,
         "sft_adapter_path": str(sft_adapter_path) if sft_adapter_path else None,
         "hardware_profile": hw.name,
-        "num_generations": hw.grpo_num_generations,
+        "num_generations": effective_num_generations,
+        "max_steps": resolved_max_steps,
         "vllm_gpu_memory_utilization": hw.vllm_gpu_memory_utilization,
         "max_hours": max_hours,
         "resume_checkpoint": None,
@@ -527,6 +537,7 @@ def run_grpo_training(
 
     if spec.unsloth_loader == "FastVisionModel":
         if hw.min_vram_gb < 85.0:
+            os.environ.setdefault("UNSLOTH_GC_KEEP_LAYERS", "0")
             os.environ.setdefault("UNSLOTH_GC_KEEP_MAX_GB", "12")
         from unsloth import FastVisionModel as LoaderCls  # type: ignore[import-not-found]
     else:
@@ -648,7 +659,7 @@ def run_grpo_training(
         ]
         return msp_rlvr_reward_fn(texts, scenario_pool=scenario_pool, scenario_id=scenario_id, **kwargs)
 
-    effective_save_steps = max(1, min(25, max_steps // 2)) if max_steps > 0 else 25
+    effective_save_steps = max(1, min(25, resolved_max_steps // 2)) if resolved_max_steps > 0 else 25
     grpo_config_kwargs: dict[str, Any] = {
         "output_dir": str(output_dir),
         "use_vllm": effective_use_vllm,
@@ -658,16 +669,17 @@ def run_grpo_training(
         "adam_beta1": 0.9,
         "adam_beta2": 0.99,
         "weight_decay": 0.1,
+        "max_grad_norm": spec.sft_max_grad_norm,
         "lr_scheduler_type": "cosine",
         "optim": "adamw_8bit",
         "logging_steps": 1,
         "per_device_train_batch_size": 1,
         "gradient_accumulation_steps": 4,
-        "num_generations": hw.grpo_num_generations,
+        "num_generations": effective_num_generations,
         "max_prompt_length": 1536,
-        "max_completion_length": 2048,
+        "max_completion_length": effective_max_completion_length,
         "max_tool_calling_iterations": 10,
-        "max_steps": max_steps,
+        "max_steps": resolved_max_steps,
         "save_strategy": "steps",
         "save_steps": effective_save_steps,
         "save_total_limit": 3,
@@ -757,7 +769,7 @@ def main() -> None:
     parser.add_argument("--run-id", default="openmsp-grpo-v1")
     parser.add_argument("--train-scenarios", type=int, default=600)
     parser.add_argument("--max-hours", type=float, default=22.5)
-    parser.add_argument("--max-steps", type=int, default=400)
+    parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--resume", default="auto")
     parser.add_argument("--gcs-bucket", default=None)
     parser.add_argument("--gcs-prefix", default="openmsp/grpo")

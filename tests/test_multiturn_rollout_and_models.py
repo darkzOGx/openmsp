@@ -42,12 +42,19 @@ def test_model_registry_apache2_qwen3_and_gemma4() -> None:
     assert qwen.license == "Apache-2.0"
     assert qwen.hf_model_id == "Qwen/Qwen3-8B"
     assert qwen.vllm_tool_parser == "hermes"
+    assert qwen.sft_learning_rate == 2e-4
+    assert qwen.default_sft_max_steps == -1
+    assert qwen.default_grpo_max_steps == 400
 
     assert gemma.license == "Apache-2.0"
     assert gemma.hf_model_id == "google/gemma-4-12B-it"
     assert gemma.vllm_tool_parser == "gemma4"
     assert gemma.finetune_vision_layers_v1 is False
     assert gemma.supports_v1_1_screenshots is True
+    assert gemma.sft_learning_rate == 5e-5
+    assert gemma.sft_max_grad_norm == 0.5
+    assert gemma.default_sft_max_steps == 1000
+    assert gemma.default_grpo_max_steps == 120
 
 
 def test_hardware_profile_selection_by_vram() -> None:
@@ -117,6 +124,9 @@ def test_sft_assistant_only_loss_masking_and_dry_run(tmp_path: Path) -> None:
     )
     assert dry["hf_model_id"] == "google/gemma-4-12B-it"
     assert dry["load_in_4bit"] is False
+    assert dry["learning_rate"] == 5e-5
+    assert dry["max_grad_norm"] == 0.5
+    assert dry["max_steps"] == 1000
 
 
 def test_execute_multiturn_gym_rollout_end_to_end() -> None:

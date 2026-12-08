@@ -19,6 +19,10 @@ class ModelSpec:
     finetune_vision_layers_v1: bool = False
     finetune_language_layers: bool = True
     supports_v1_1_screenshots: bool = False
+    sft_learning_rate: float = 2e-4
+    sft_max_grad_norm: float = 1.0
+    default_sft_max_steps: int = -1
+    default_grpo_max_steps: int = 400
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,10 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         finetune_vision_layers_v1=False,
         finetune_language_layers=True,
         supports_v1_1_screenshots=True,
+        sft_learning_rate=5e-5,
+        sft_max_grad_norm=0.5,
+        default_sft_max_steps=1000,
+        default_grpo_max_steps=120,
     ),
 }
 

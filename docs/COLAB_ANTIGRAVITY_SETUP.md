@@ -43,6 +43,7 @@ Colab VM disks (`/content`) are wiped at the 24h limit. OpenMSP syncs full train
    - `HF_TOKEN`: your Hugging Face write token
    - `OPENMSP_GCS_BUCKET`: `openmsp-checkpoints-<your-id>`
    - `OPENMSP_HF_REPO`: `<your-hf-handle>/openmsp`
+   - `GITHUB_TOKEN` *(while `darkzOGx/openmsp` is private during training)*: a fine-grained GitHub PAT scoped strictly to `darkzOGx/openmsp` (**Contents: Read-only**). Cell 2 injects it ephemerally via `GIT_CONFIG_*` `http.https://github.com/.extraheader` (never saved in `.git/config` or logged in command tracebacks), and continues working unchanged once the repo is made public.
    - Optional: `OPENMSP_MODEL_KEY` (`"qwen3-8b"` or `"gemma4-12b"`), `OPENMSP_MAX_HOURS` (`"22.5"`)
 4. Cell 2 automatically clones `https://github.com/darkzOGx/openmsp.git` (override via `OPENMSP_REPO_URL` if needed).
 
@@ -59,8 +60,14 @@ Before burning high-end GPU units, verify live end-to-end resume on a cheap `L4`
 - **Session 2 (Fresh Runtime Resume):** Disconnect and delete the Colab runtime, attach a fresh `L4` runtime, unset `OPENMSP_SMOKE_FORCE_HANDOFF` (keep `OPENMSP_SMOKE_TEST="1"`), and click **Run All**. Cell 3 SHA-256-verifies and resumes `step N -> 40`, uploads `final_sft_adapter` with `status: "COMPLETED"`, and hands off cleanly to Cell 4 (`--max-steps 10 --no-gguf`).
 
 ### Option 2: CLI Smoke Drill in a Colab Terminal / Cell
+*(Recommended: run Cells 1–2 of `notebooks/colab_runner.ipynb` first so `GITHUB_TOKEN` private cloning and `[train]` installation are handled safely without exposing tokens in shell history, or set `GIT_CONFIG_*` auth when cloning while private.)*
 ```bash
-git clone https://github.com/darkzOGx/openmsp.git /content/openmsp
+# While darkzOGx/openmsp is private, pass a read-only fine-grained PAT via GIT_CONFIG_*:
+B64=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+  GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $B64" \
+  git clone https://github.com/darkzOGx/openmsp.git /content/openmsp
 pip install -q uv && uv pip install --system -e "/content/openmsp[train]"
 openmsp-datagen --split train --count 60 --verify-decontamination --output /content/openmsp/data/artifacts/sft_smoke.jsonl
 

@@ -922,6 +922,9 @@ def run_grpo_training(
     effective_max_completion_length = (
         1536 if spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0 else 2048
     )
+    effective_load_in_4bit = bool(
+        hw.load_in_4bit or (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0)
+    )
     store = build_checkpoint_store(
         local_mirror_dir=output_dir / "_remote_mirror" if not (gcs_bucket or hf_repo_id) else None,
         gcs_bucket=gcs_bucket,
@@ -936,6 +939,7 @@ def run_grpo_training(
         "hf_model_id": spec.hf_model_id,
         "sft_adapter_path": str(sft_adapter_path) if sft_adapter_path else None,
         "hardware_profile": hw.name,
+        "load_in_4bit": effective_load_in_4bit,
         "num_generations": effective_num_generations,
         "max_steps": resolved_max_steps,
         "vllm_gpu_memory_utilization": hw.vllm_gpu_memory_utilization,
@@ -1005,7 +1009,7 @@ def run_grpo_training(
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=hw.load_in_4bit,
+                load_in_4bit=effective_load_in_4bit,
                 fast_inference=True,
                 max_lora_rank=hw.lora_r,
                 gpu_memory_utilization=hw.vllm_gpu_memory_utilization,
@@ -1015,21 +1019,21 @@ def run_grpo_training(
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=hw.load_in_4bit,
+                load_in_4bit=effective_load_in_4bit,
             )
     else:
         try:
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=hw.load_in_4bit,
+                load_in_4bit=effective_load_in_4bit,
                 use_gradient_checkpointing="unsloth",
             )
         except TypeError:
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=hw.load_in_4bit,
+                load_in_4bit=effective_load_in_4bit,
             )
 
     text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)

@@ -28,6 +28,7 @@ from openmsp.train.grpo_rlvr import (
     parse_model_tool_calls,
     render_sft_aligned_prompt,
     resolve_eos_token_ids,
+    run_grpo_training,
 )
 from openmsp.train.model_registry import MODEL_REGISTRY, detect_hardware_profile, get_model_spec
 from openmsp.train.sft_train import (
@@ -132,6 +133,22 @@ def test_sft_assistant_only_loss_masking_and_dry_run(tmp_path: Path) -> None:
     assert dry["learning_rate"] == 5e-5
     assert dry["max_grad_norm"] == 0.5
     assert dry["max_steps"] == 1000
+
+    grpo_a100 = run_grpo_training(
+        model_key="gemma4-12b",
+        output_dir=tmp_path / "grpo_g4_80",
+        vram_gb=80.0,
+        dry_run=True,
+    )
+    assert grpo_a100["load_in_4bit"] is True
+    assert grpo_a100["num_generations"] == 2
+    grpo_b96 = run_grpo_training(
+        model_key="gemma4-12b",
+        output_dir=tmp_path / "grpo_g4_96",
+        vram_gb=96.0,
+        dry_run=True,
+    )
+    assert grpo_b96["load_in_4bit"] is False
 
 
 def test_execute_multiturn_gym_rollout_end_to_end() -> None:

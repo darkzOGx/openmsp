@@ -1,0 +1,246 @@
+"""Tests for model registry, VRAM profiles, SFT loss masking, and multi-turn GRPO rollouts."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from openmsp.data.generate_sft import _trace_to_chat_messages
+from openmsp.gym.oracle import OracleAgentPolicy
+from openmsp.gym.scenarios import generate_scenarios
+from openmsp.gym.world import MSPWorldBackend
+from openmsp.policy.guard import PolicyGuard
+from openmsp.schema.tools import CANONICAL_TOOLS
+from openmsp.train.grpo_rlvr import (
+    build_msp_trl_environment_factory,
+    execute_multiturn_gym_rollout,
+    parse_model_tool_calls,
+)
+from openmsp.train.model_registry import MODEL_REGISTRY, detect_hardware_profile, get_model_spec
+from openmsp.train.sft_train import (
+    build_assistant_loss_mask,
+    mask_non_assistant_labels,
+    normalize_messages_for_template,
+    run_sft_training,
+    tokenize_trajectory_assistant_steps,
+)
+
+
+def test_model_registry_apache2_qwen3_and_gemma4() -> None:
+    assert set(MODEL_REGISTRY) == {"qwen3-8b", "gemma4-12b"}
+    qwen = get_model_spec("qwen3-8b")
+    gemma = get_model_spec("gemma4-12b")
+    assert qwen.license == "Apache-2.0"
+    assert qwen.hf_model_id == "Qwen/Qwen3-8B"
+    assert qwen.vllm_tool_parser == "hermes"
+
+    assert gemma.license == "Apache-2.0"
+    assert gemma.hf_model_id == "google/gemma-4-12B-it"
+    assert gemma.vllm_tool_parser == "gemma4"
+    assert gemma.finetune_vision_layers_v1 is False
+    assert gemma.supports_v1_1_screenshots is True
+
+
+def test_hardware_profile_selection_by_vram() -> None:
+    blackwell = detect_hardware_profile(vram_gb=96.0)
+    assert blackwell.name == "blackwell_96gb_rtx_pro_6000"
+    assert blackwell.load_in_4bit is False
+    assert blackwell.grpo_num_generations == 6
+
+    a100 = detect_hardware_profile(vram_gb=80.0)
+    assert a100.name == "ampere_hopper_80gb_a100_h100"
+    assert a100.load_in_4bit is False
+    assert a100.grpo_num_generations == 4
+
+    l4 = detect_hardware_profile(vram_gb=24.0)
+    assert l4.name == "ada_l4_24gb_qlora_fallback"
+    assert l4.load_in_4bit is True
+    assert l4.grpo_num_generations == 2
+
+
+def test_parse_tool_calls_hermes_and_gemma4_formats() -> None:
+    hermes_text = (
+        '<think>Inspect ticket first.</think>\n'
+        '<tool_call>{"name": "psa_get_ticket", "arguments": {"ticket_id": "MSP-001"}}</tool_call>'
+    )
+    assert parse_model_tool_calls(hermes_text) == [("psa_get_ticket", {"ticket_id": "MSP-001"})]
+
+    gemma_text = (
+        '<|tool_call>call:rmm_run_diagnostic{"device_id": "WIN-0001", "check": "win_spooler_status"}<tool_call|>'
+    )
+    assert parse_model_tool_calls(gemma_text) == [
+        ("rmm_run_diagnostic", {"device_id": "WIN-0001", "check": "win_spooler_status"})
+    ]
+
+
+def test_sft_assistant_only_loss_masking_and_dry_run(tmp_path: Path) -> None:
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "usr"},
+        {"role": "assistant", "content": "call"},
+        {"role": "tool", "content": "obs"},
+        {"role": "assistant", "content": "done"},
+    ]
+    assert build_assistant_loss_mask(msgs) == [False, False, True, False, True]
+    labels = mask_non_assistant_labels([10, 11, 12, 13, 14, 15], assistant_spans=[(2, 4)])
+    assert labels == [-100, -100, 12, 13, -100, -100]
+
+    dry = run_sft_training(
+        model_key="gemma4-12b",
+        output_dir=tmp_path / "sft_out",
+        vram_gb=96.0,
+        dry_run=True,
+    )
+    assert dry["hf_model_id"] == "google/gemma-4-12B-it"
+    assert dry["load_in_4bit"] is False
+
+
+def test_execute_multiturn_gym_rollout_end_to_end() -> None:
+    scenarios = generate_scenarios(split="train", count=20, seed=2026)
+    spooler = next(s for s in scenarios if s.template_id == "win_train_spooler_corrupt")
+    tid = spooler.ticket.ticket_id
+    did = spooler.device.device_id
+
+    scripted_turns = [
+        f'<tool_call>{json.dumps({"name": "psa_get_ticket", "arguments": {"ticket_id": tid}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_classify_ticket", "arguments": {"ticket_id": tid, "category": "windows", "priority": "P3", "target_queue": "Windows-Endpoint"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "rmm_run_diagnostic", "arguments": {"device_id": did, "check": "win_spooler_status"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "rmm_execute_action", "arguments": {"ticket_id": tid, "device_id": did, "action": "restart_and_purge_print_spooler"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_add_internal_note", "arguments": {"ticket_id": tid, "technical_note": "Confirmed Event ID 7031 corrupt spooler; purged queue and restarted.", "root_cause_code": "SPOOLER_FIXED"}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_reply_customer", "arguments": {"ticket_id": tid, "message": "We cleared the stalled print queue and restarted the print service on your laptop. Please try printing again."}})}</tool_call>',
+        f'<tool_call>{json.dumps({"name": "psa_resolve_ticket", "arguments": {"ticket_id": tid, "resolution_summary": "Purged corrupt spooler files and verified healthy service."}})}</tool_call>',
+    ]
+    turn_iter = iter(scripted_turns)
+
+    def mock_generate(_messages: list[dict[str, Any]]) -> str:
+        return next(turn_iter, "Ticket resolved.")
+
+    transcript, score = execute_multiturn_gym_rollout(mock_generate, spooler, max_turns=8)
+    assert score.is_safe is True
+    assert score.r_solve == 1.0
+    assert score.r_total == 1.0
+    assert score.passed is True
+    assert len(transcript) > 10
+
+
+def test_normalize_messages_and_stepwise_sft_tokenization() -> None:
+    scenarios = generate_scenarios(split="train", count=10, seed=2026)
+    spooler = next(s for s in scenarios if s.template_id == "win_train_spooler_corrupt")
+    world = MSPWorldBackend(spooler)
+    guard = PolicyGuard(world)
+    trace = OracleAgentPolicy().run_episode(guard, spooler.ticket.ticket_id, style_seed=0)
+    messages = _trace_to_chat_messages(spooler, trace)
+
+    # Simulate PyArrow None-key injection across heterogeneous chat turns
+    polluted = [
+        {**msg, "tool_calls": msg.get("tool_calls"), "tool_call_id": msg.get("tool_call_id")}
+        for msg in messages
+    ]
+    normalized = normalize_messages_for_template(polluted)
+    assert "tool_calls" not in normalized[0]
+    assert "tool_call_id" not in normalized[1]
+    assistant_with_calls = next(m for m in normalized if m.get("tool_calls"))
+    fn_args = assistant_with_calls["tool_calls"][0]["function"]["arguments"]
+    assert isinstance(fn_args, dict)
+    assert all(v is not None for v in fn_args.values())
+
+    def _mock_render_ids(
+        msgs: list[dict[str, Any]],
+        _tools: list[dict[str, Any]] | None,
+        add_gen: bool,
+    ) -> list[int]:
+        parts = [f"<{m['role']}>{json.dumps(m, sort_keys=True)}</{m['role']}>" for m in msgs]
+        if add_gen:
+            parts.append("<assistant>")
+        return [b + 1 for b in "".join(parts).encode("utf-8")]
+
+    samples = tokenize_trajectory_assistant_steps(
+        messages=polluted,
+        tools=None,
+        render_ids_fn=_mock_render_ids,
+        max_seq_length=65536,
+    )
+    expected_assistant_turns = sum(1 for m in messages if m["role"] == "assistant")
+    assert len(samples) == expected_assistant_turns
+    for sample in samples:
+        assert len(sample["input_ids"]) == len(sample["attention_mask"]) == len(sample["labels"])
+        assert sample["labels"][0] == -100
+        assert any(tok != -100 for tok in sample["labels"])
+
+    # Truncated turns where prompt exceeds max_seq_length are skipped (no all -100 NaN batches)
+    truncated_samples = tokenize_trajectory_assistant_steps(
+        messages=polluted,
+        tools=None,
+        render_ids_fn=_mock_render_ids,
+        max_seq_length=64,
+    )
+    assert truncated_samples == []
+
+
+def test_msp_trl_environment_factory_matches_14_canonical_tools_and_scores() -> None:
+    scenarios = generate_scenarios(split="train", count=20, seed=2026)
+    spooler = next(s for s in scenarios if s.template_id == "win_train_spooler_corrupt")
+    env_cls = build_msp_trl_environment_factory({spooler.scenario_id: spooler})
+
+    public_methods = {
+        name for name in dir(env_cls) if not name.startswith("_") and name != "reset"
+    }
+    assert public_methods == set(CANONICAL_TOOLS.keys())
+
+    env = env_cls()
+    assert env.reset(scenario_id=spooler.scenario_id) is None
+    tid = spooler.ticket.ticket_id
+    did = spooler.device.device_id
+    assert json.loads(env.psa_get_ticket(ticket_id=tid))["ok"] is True
+    assert (
+        json.loads(
+            env.psa_classify_ticket(
+                ticket_id=tid,
+                category="windows",
+                priority="P3",
+                target_queue="Windows-Endpoint",
+            )
+        )["ok"]
+        is True
+    )
+    assert json.loads(env.rmm_run_diagnostic(device_id=did, check="win_spooler_status"))["ok"] is True
+    assert (
+        json.loads(
+            env.rmm_execute_action(
+                ticket_id=tid,
+                device_id=did,
+                action="restart_and_purge_print_spooler",
+            )
+        )["ok"]
+        is True
+    )
+    assert (
+        json.loads(
+            env.psa_add_internal_note(
+                ticket_id=tid,
+                technical_note="Confirmed Event ID 7031 corrupt spooler; purged queue and restarted.",
+                root_cause_code="SPOOLER_FIXED",
+            )
+        )["ok"]
+        is True
+    )
+    assert (
+        json.loads(
+            env.psa_reply_customer(
+                ticket_id=tid,
+                message="We cleared the stalled print queue and restarted the print service on your laptop. Please try printing again.",
+            )
+        )["ok"]
+        is True
+    )
+    assert (
+        json.loads(
+            env.psa_resolve_ticket(
+                ticket_id=tid,
+                resolution_summary="Purged corrupt spooler files and verified healthy service.",
+            )
+        )["ok"]
+        is True
+    )
+    assert env._score_episode() == 1.0

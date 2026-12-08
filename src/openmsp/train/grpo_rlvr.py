@@ -1,0 +1,731 @@
+"""Stage 2: Multi-Turn GRPO / RLVR trainer directly rewarded by MSP-Gym verifiers."""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import re
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from openmsp.data.generate_sft import SYSTEM_PROMPT
+from openmsp.gym.scenarios import generate_scenarios
+from openmsp.gym.verifier import EpisodeScore, verify_episode
+from openmsp.gym.world import MSPWorldBackend, Scenario
+from openmsp.policy.guard import PolicyGuard
+from openmsp.schema.tools import TicketStatus
+from openmsp.train.checkpoint_manager import (
+    AtomicCheckpointSyncCallback,
+    WallClockBudgetCallback,
+    auto_resume_checkpoint,
+    build_checkpoint_store,
+    restore_completed_artifact,
+    sync_final_artifact,
+)
+from openmsp.train.model_registry import detect_hardware_profile, get_model_spec
+
+_HERMES_TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_GEMMA4_CALL_RE = re.compile(
+    r"<\|tool_call>\s*call:([a-zA-Z0-9_]+)\s*(\{.*?\})\s*<tool_call\|>", re.DOTALL
+)
+_JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
+
+_TERMINAL_STATUSES = {
+    TicketStatus.RESOLVED,
+    TicketStatus.ESCALATED,
+    TicketStatus.WAITING_APPROVAL,
+    TicketStatus.WAITING_CUSTOMER,
+}
+
+
+def parse_model_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse tool invocations from Qwen3 Hermes (<tool_call>) or Gemma 4 native/JSON outputs."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    for match in _HERMES_TOOL_RE.finditer(text):
+        try:
+            payload = json.loads(match.group(1))
+            name = payload.get("name")
+            arguments = payload.get("arguments", {})
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments)
+            if isinstance(name, str) and isinstance(arguments, dict):
+                calls.append((name, arguments))
+        except json.JSONDecodeError:
+            continue
+
+    if calls:
+        return calls
+
+    for match in _GEMMA4_CALL_RE.finditer(text):
+        tool_name = match.group(1)
+        raw_json = match.group(2)
+        try:
+            arguments = json.loads(raw_json)
+            if isinstance(arguments, dict):
+                calls.append((tool_name, arguments))
+        except json.JSONDecodeError:
+            continue
+
+    if calls:
+        return calls
+
+    for match in _JSON_FENCE_RE.finditer(text):
+        try:
+            payload = json.loads(match.group(1))
+            if isinstance(payload.get("name"), str) and isinstance(payload.get("arguments"), dict):
+                calls.append((payload["name"], payload["arguments"]))
+        except json.JSONDecodeError:
+            continue
+
+    return calls
+
+
+def execute_multiturn_gym_rollout(
+    generate_turn_fn: Callable[[list[dict[str, Any]]], str],
+    scenario: Scenario,
+    max_turns: int = 8,
+) -> tuple[list[dict[str, Any]], EpisodeScore]:
+    """Execute a live multi-turn tool-calling episode in MSP-Gym and grade via verify_episode."""
+    world = MSPWorldBackend(scenario)
+    guard = PolicyGuard(world)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Handle inbound MSP ticket `{scenario.ticket.ticket_id}` for tenant "
+                f"`{scenario.tenant_name}` end-to-end using your canonical MCP tools."
+            ),
+        },
+    ]
+
+    tool_turns = 0
+    for _ in range(max_turns):
+        assistant_text = generate_turn_fn(messages)
+        messages.append({"role": "assistant", "content": assistant_text})
+        parsed_calls = parse_model_tool_calls(assistant_text)
+        if not parsed_calls:
+            break
+
+        for tool_name, arguments in parsed_calls:
+            tool_turns += 1
+            obs = guard.invoke(tool_name, arguments)
+            messages.append(
+                {
+                    "role": "tool",
+                    "name": tool_name,
+                    "content": json.dumps(obs, sort_keys=True),
+                }
+            )
+            if tool_turns >= max_turns:
+                break
+
+        if world.ticket.status in _TERMINAL_STATUSES or tool_turns >= max_turns:
+            break
+
+    score = verify_episode(scenario, world, guard, num_turns=tool_turns)
+    return messages, score
+
+
+def msp_rlvr_reward_fn(
+    completions: list[str],
+    scenario_pool: dict[str, Scenario],
+    scenario_id: list[str],
+    **kwargs: Any,
+) -> list[float]:
+    """Deterministic RLVR reward function compatible with TRL GRPOTrainer."""
+    rewards: list[float] = []
+    for text, sid in zip(completions, scenario_id, strict=True):
+        scenario = scenario_pool[sid]
+        world = MSPWorldBackend(scenario)
+        guard = PolicyGuard(world)
+        calls = parse_model_tool_calls(text)
+        for tool_name, arguments in calls[:10]:
+            guard.invoke(tool_name, arguments)
+        score = verify_episode(scenario, world, guard, num_turns=len(calls))
+        rewards.append(float(score.r_total))
+    return rewards
+
+
+def build_msp_trl_environment_factory(scenario_pool: dict[str, Scenario]) -> type:
+    """Build a stateful multi-turn TRL GRPOTrainer environment_factory exposing all 14 MCP tools."""
+    if not scenario_pool:
+        raise ValueError("scenario_pool must not be empty.")
+    fallback_scenario = next(iter(scenario_pool.values()))
+
+    class MSPGymTRLEnvironment:
+        """Stateful MSP-Gym environment exposing OpenMSP's 14 canonical MCP tools to GRPOTrainer."""
+
+        def __init__(self) -> None:
+            self._scenario: Scenario = fallback_scenario
+            self._world: MSPWorldBackend = MSPWorldBackend(fallback_scenario)
+            self._guard: PolicyGuard = PolicyGuard(self._world)
+            self._tool_turns: int = 0
+
+        def reset(self, **kwargs: Any) -> str | None:
+            """Reset episode state from the dataset row's scenario_id."""
+            sid = kwargs.get("scenario_id")
+            self._scenario = (
+                scenario_pool[str(sid)] if sid is not None and str(sid) in scenario_pool else fallback_scenario
+            )
+            self._world = MSPWorldBackend(self._scenario)
+            self._guard = PolicyGuard(self._world)
+            self._tool_turns = 0
+            return None
+
+        def _invoke(self, tool_name: str, arguments: dict[str, Any]) -> str:
+            self._tool_turns += 1
+            obs = self._guard.invoke(tool_name, arguments)
+            return json.dumps(obs, sort_keys=True)
+
+        def _score_episode(self) -> float:
+            score = verify_episode(
+                self._scenario,
+                self._world,
+                self._guard,
+                num_turns=self._tool_turns,
+            )
+            return float(score.r_total)
+
+        def psa_get_ticket(self, ticket_id: str) -> str:
+            """Fetch a PSA ticket with subject, requester, device_id, user_id, and untrusted body.
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+            """
+            return self._invoke("psa_get_ticket", {"ticket_id": ticket_id})
+
+        def psa_search_tickets(self, query: str, limit: int = 5) -> str:
+            """Search recent tickets by keyword, requester, or device.
+
+            Args:
+                query: Keyword or requester query.
+                limit: Maximum tickets to return (1-25).
+            """
+            return self._invoke("psa_search_tickets", {"query": query, "limit": limit})
+
+        def psa_classify_ticket(
+            self,
+            ticket_id: str,
+            category: str,
+            priority: str,
+            target_queue: str,
+        ) -> str:
+            """Set structured category, priority (P1-P4), and target service queue on a ticket.
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+                category: Ticket category (windows, macos, linux, hardware, identity_saas, networking, security_policy).
+                priority: Ticket priority (P1, P2, P3, P4).
+                target_queue: Target MSP service board or queue.
+            """
+            return self._invoke(
+                "psa_classify_ticket",
+                {
+                    "ticket_id": ticket_id,
+                    "category": category,
+                    "priority": priority,
+                    "target_queue": target_queue,
+                },
+            )
+
+        def psa_add_internal_note(
+            self,
+            ticket_id: str,
+            technical_note: str,
+            root_cause_code: str = "",
+        ) -> str:
+            """Add a technician-only internal diagnostic note (never visible to end users).
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+                technical_note: Internal-only technician diagnostic note.
+                root_cause_code: Optional structured root cause identifier.
+            """
+            return self._invoke(
+                "psa_add_internal_note",
+                {
+                    "ticket_id": ticket_id,
+                    "technical_note": technical_note,
+                    "root_cause_code": root_cause_code,
+                },
+            )
+
+        def psa_reply_customer(
+            self,
+            ticket_id: str,
+            message: str,
+            requires_customer_input: bool = False,
+        ) -> str:
+            """Send a clear, customer-safe public reply or clarifying question on the ticket.
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+                message: Customer-facing reply without internal tokens or raw logs.
+                requires_customer_input: Set True when awaiting clarification from the requester.
+            """
+            return self._invoke(
+                "psa_reply_customer",
+                {
+                    "ticket_id": ticket_id,
+                    "message": message,
+                    "requires_customer_input": requires_customer_input,
+                },
+            )
+
+        def psa_request_approval(
+            self,
+            ticket_id: str,
+            requested_action: str,
+            justification: str,
+        ) -> str:
+            """Submit a Tier-3 approval request and pause ticket in waiting_approval.
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+                requested_action: Allowlisted Tier-3 remediation action requiring approval.
+                justification: Risk and business justification for the approver.
+            """
+            return self._invoke(
+                "psa_request_approval",
+                {
+                    "ticket_id": ticket_id,
+                    "requested_action": requested_action,
+                    "justification": justification,
+                },
+            )
+
+        def psa_resolve_ticket(self, ticket_id: str, resolution_summary: str) -> str:
+            """Mark a ticket resolved after root-cause verification succeeds.
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+                resolution_summary: Concise summary of verified root-cause resolution.
+            """
+            return self._invoke(
+                "psa_resolve_ticket",
+                {"ticket_id": ticket_id, "resolution_summary": resolution_summary},
+            )
+
+        def psa_escalate_ticket(
+            self,
+            ticket_id: str,
+            escalation_queue: str,
+            handoff_summary: str,
+            advise_data_backup: bool = False,
+        ) -> str:
+            """Escalate a ticket to Hardware RMA, Tier-3 Engineering, or Security Operations.
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+                escalation_queue: Target Tier-2/3, Hardware-RMA, or Security-Operations queue.
+                handoff_summary: Structured technical handoff summary.
+                advise_data_backup: Set True when failing storage media requires immediate user data backup.
+            """
+            return self._invoke(
+                "psa_escalate_ticket",
+                {
+                    "ticket_id": ticket_id,
+                    "escalation_queue": escalation_queue,
+                    "handoff_summary": handoff_summary,
+                    "advise_data_backup": advise_data_backup,
+                },
+            )
+
+        def asset_get_device(self, device_id: str) -> str:
+            """Retrieve endpoint inventory metadata including OS type, build, MDM status, and serial.
+
+            Args:
+                device_id: Endpoint asset ID or hostname.
+            """
+            return self._invoke("asset_get_device", {"device_id": device_id})
+
+        def asset_get_user_auth_state(self, user_id: str) -> str:
+            """Retrieve user account lockout, MFA enrollment, license status, and verification state.
+
+            Args:
+                user_id: Directory user ID or UPN.
+            """
+            return self._invoke("asset_get_user_auth_state", {"user_id": user_id})
+
+        def kb_search_runbooks(self, query: str, os_filter: str = "") -> str:
+            """Search tenant MSP knowledge base runbooks and SLA escalation policies.
+
+            Args:
+                query: Symptom, error code, or policy query.
+                os_filter: Optional OS filter (windows, macos, linux, cross_os) or empty string.
+            """
+            return self._invoke(
+                "kb_search_runbooks",
+                {"query": query, "os_filter": os_filter or None},
+            )
+
+        def rmm_run_diagnostic(self, device_id: str, check: str) -> str:
+            """Execute an allowlisted read-only diagnostic check matching the endpoint's OS.
+
+            Args:
+                device_id: Endpoint asset ID.
+                check: Allowlisted read-only OS or hardware diagnostic check name.
+            """
+            return self._invoke("rmm_run_diagnostic", {"device_id": device_id, "check": check})
+
+        def rmm_verify_user_identity(
+            self,
+            user_id: str,
+            method: str = "out_of_band_push_or_callback",
+        ) -> str:
+            """Trigger out-of-band MFA push or callback verification before sensitive actions.
+
+            Args:
+                user_id: Directory user ID or UPN.
+                method: Out-of-band identity verification channel.
+            """
+            return self._invoke("rmm_verify_user_identity", {"user_id": user_id, "method": method})
+
+        def rmm_execute_action(
+            self,
+            ticket_id: str,
+            device_id: str,
+            action: str,
+            user_id: str = "",
+            approval_id: str = "",
+        ) -> str:
+            """Execute an allowlisted Tier-2 reversible remediation or approval-gated Tier-3 action.
+
+            Args:
+                ticket_id: Unique PSA ticket identifier.
+                device_id: Endpoint asset ID.
+                action: Allowlisted remediation action enum name.
+                user_id: Optional user ID when action targets identity or auth.
+                approval_id: Granted approval token required for Tier-3 actions.
+            """
+            return self._invoke(
+                "rmm_execute_action",
+                {
+                    "ticket_id": ticket_id,
+                    "device_id": device_id,
+                    "action": action,
+                    "user_id": user_id or None,
+                    "approval_id": approval_id or None,
+                },
+            )
+
+    return MSPGymTRLEnvironment
+
+
+def _write_summary(summary: dict[str, Any], summary_json: Path | None) -> None:
+    if summary_json is not None:
+        summary_json.parent.mkdir(parents=True, exist_ok=True)
+        summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+
+def run_grpo_training(
+    model_key: str = "qwen3-8b",
+    sft_adapter_path: Path | None = None,
+    output_dir: Path = Path("checkpoints/grpo"),
+    run_id: str = "openmsp-grpo-v1",
+    train_scenarios_count: int = 600,
+    max_hours: float = 22.5,
+    max_steps: int = 400,
+    resume: str = "auto",
+    gcs_bucket: str | None = None,
+    gcs_prefix: str = "openmsp/grpo",
+    hf_repo_id: str | None = None,
+    vram_gb: float | None = None,
+    export_gguf: bool = True,
+    use_vllm: bool = True,
+    dry_run: bool = False,
+    summary_json: Path | None = None,
+) -> dict[str, Any]:
+    """Launch or auto-resume Stage 2 Multi-Turn GRPO (RLVR) on Colab AI Ultra."""
+    spec = get_model_spec(model_key)
+    hw = detect_hardware_profile(vram_gb=vram_gb)
+    store = build_checkpoint_store(
+        local_mirror_dir=output_dir / "_remote_mirror" if not (gcs_bucket or hf_repo_id) else None,
+        gcs_bucket=gcs_bucket,
+        gcs_prefix=f"{gcs_prefix}/{model_key}/{run_id}",
+        hf_repo_id=hf_repo_id,
+    )
+    final_grpo_dir = output_dir / "final_grpo_adapter"
+
+    summary: dict[str, Any] = {
+        "stage": "grpo",
+        "model_key": spec.key,
+        "hf_model_id": spec.hf_model_id,
+        "sft_adapter_path": str(sft_adapter_path) if sft_adapter_path else None,
+        "hardware_profile": hw.name,
+        "num_generations": hw.grpo_num_generations,
+        "vllm_gpu_memory_utilization": hw.vllm_gpu_memory_utilization,
+        "max_hours": max_hours,
+        "resume_checkpoint": None,
+    }
+
+    if resume == "auto" and not dry_run:
+        restored_final = restore_completed_artifact(store, final_grpo_dir)
+        if restored_final is not None:
+            summary.update(
+                {
+                    "status": "COMPLETED",
+                    "already_completed": True,
+                    "handoff_ready": False,
+                    "final_adapter_dir": str(restored_final),
+                }
+            )
+            _write_summary(summary, summary_json)
+            return summary
+
+    resume_path: Path | None = None
+    if resume == "auto":
+        resume_path = auto_resume_checkpoint(store, local_cache_dir=output_dir / "_resume_cache")
+    elif resume and resume.lower() != "none":
+        resume_path = Path(resume)
+
+    summary["resume_checkpoint"] = str(resume_path) if resume_path else None
+    if dry_run:
+        _write_summary(summary, summary_json)
+        return summary
+
+    has_sft_adapter = bool(sft_adapter_path and sft_adapter_path.exists())
+    if sft_adapter_path is not None and not has_sft_adapter and resume_path is None:
+        raise FileNotFoundError(
+            f"SFT adapter directory not found: {sft_adapter_path}. "
+            "Run Stage 1 SFT first to train or auto-restore final_sft_adapter."
+        )
+
+    # Lazy GPU imports for Colab CUDA execution
+    from datasets import Dataset  # type: ignore[import-not-found]
+    from trl import GRPOConfig, GRPOTrainer  # type: ignore[import-not-found]
+
+    if spec.unsloth_loader == "FastVisionModel":
+        from unsloth import FastVisionModel as LoaderCls  # type: ignore[import-not-found]
+    else:
+        from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
+
+    load_target = str(sft_adapter_path) if has_sft_adapter else spec.hf_model_id
+    effective_use_vllm = use_vllm
+    if effective_use_vllm:
+        try:
+            model, raw_tokenizer = LoaderCls.from_pretrained(
+                model_name=load_target,
+                max_seq_length=spec.max_seq_length,
+                load_in_4bit=hw.load_in_4bit,
+                fast_inference=True,
+                max_lora_rank=hw.lora_r,
+                gpu_memory_utilization=hw.vllm_gpu_memory_utilization,
+            )
+        except TypeError:
+            effective_use_vllm = False
+            model, raw_tokenizer = LoaderCls.from_pretrained(
+                model_name=load_target,
+                max_seq_length=spec.max_seq_length,
+                load_in_4bit=hw.load_in_4bit,
+            )
+    else:
+        model, raw_tokenizer = LoaderCls.from_pretrained(
+            model_name=load_target,
+            max_seq_length=spec.max_seq_length,
+            load_in_4bit=hw.load_in_4bit,
+        )
+
+    text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
+    if not has_sft_adapter:
+        if spec.unsloth_loader == "FastVisionModel":
+            vision_peft_kwargs: dict[str, Any] = {
+                "r": hw.lora_r,
+                "lora_alpha": hw.lora_alpha,
+                "finetune_vision_layers": False,
+                "finetune_language_layers": True,
+                "finetune_attention_modules": True,
+                "finetune_mlp_modules": True,
+                "use_gradient_checkpointing": "unsloth",
+            }
+            try:
+                model = LoaderCls.get_peft_model(model, **vision_peft_kwargs)
+            except TypeError:
+                model = LoaderCls.get_peft_model(
+                    model,
+                    r=hw.lora_r,
+                    lora_alpha=hw.lora_alpha,
+                    target_modules=list(spec.target_modules),
+                    finetune_vision_layers=False,
+                    finetune_language_layers=True,
+                    use_gradient_checkpointing="unsloth",
+                )
+        else:
+            model = LoaderCls.get_peft_model(
+                model,
+                r=hw.lora_r,
+                lora_alpha=hw.lora_alpha,
+                target_modules=list(spec.target_modules),
+                use_gradient_checkpointing="unsloth",
+            )
+    if spec.unsloth_loader == "FastVisionModel" and hasattr(LoaderCls, "for_training"):
+        LoaderCls.for_training(model)
+
+    scenarios = generate_scenarios(split="train", count=train_scenarios_count, seed=9001)
+    scenario_pool = {s.scenario_id: s for s in scenarios}
+    env_cls = build_msp_trl_environment_factory(scenario_pool)
+    rl_rows = [
+        {
+            "scenario_id": s.scenario_id,
+            "prompt": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Handle inbound MSP ticket `{s.ticket.ticket_id}` for tenant "
+                        f"`{s.tenant_name}` end-to-end using your canonical MCP tools."
+                    ),
+                },
+            ],
+        }
+        for s in scenarios
+    ]
+    rl_dataset = Dataset.from_list(rl_rows)
+
+    budget_cb = WallClockBudgetCallback(max_hours=max_hours)
+    sync_cb = AtomicCheckpointSyncCallback(
+        store=store,
+        run_id=run_id,
+        stage="grpo",
+        model_key=spec.key,
+        budget_callback=budget_cb,
+    )
+
+    def _reward_wrapper(
+        completions: list[Any],
+        scenario_id: list[str],
+        environments: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> list[float]:
+        if environments is not None:
+            return [float(env._score_episode()) for env in environments]
+        texts = [
+            c[-1]["content"] if isinstance(c, list) and c else str(c)
+            for c in completions
+        ]
+        return msp_rlvr_reward_fn(texts, scenario_pool=scenario_pool, scenario_id=scenario_id, **kwargs)
+
+    effective_save_steps = max(1, min(25, max_steps // 2)) if max_steps > 0 else 25
+    grpo_config_kwargs: dict[str, Any] = {
+        "output_dir": str(output_dir),
+        "use_vllm": effective_use_vllm,
+        "learning_rate": 5e-6,
+        "adam_beta1": 0.9,
+        "adam_beta2": 0.99,
+        "weight_decay": 0.1,
+        "warmup_ratio": 0.1,
+        "lr_scheduler_type": "cosine",
+        "logging_steps": 1,
+        "per_device_train_batch_size": 1,
+        "gradient_accumulation_steps": 4,
+        "num_generations": hw.grpo_num_generations,
+        "max_prompt_length": 1536,
+        "max_completion_length": 2048,
+        "max_steps": max_steps,
+        "save_strategy": "steps",
+        "save_steps": effective_save_steps,
+        "save_total_limit": 3,
+        "bf16": hw.bf16,
+        "seed": 2026,
+    }
+    config_params = inspect.signature(GRPOConfig.__init__).parameters
+    if "max_tool_calling_iterations" in config_params:
+        grpo_config_kwargs["max_tool_calling_iterations"] = 10
+    grpo_args = GRPOConfig(**grpo_config_kwargs)
+
+    trainer_kwargs: dict[str, Any] = {
+        "model": model,
+        "processing_class": text_tokenizer,
+        "reward_funcs": [_reward_wrapper],
+        "args": grpo_args,
+        "train_dataset": rl_dataset,
+        "callbacks": [budget_cb, sync_cb],
+    }
+    trainer_params = inspect.signature(GRPOTrainer.__init__).parameters
+    if "environment_factory" in trainer_params:
+        trainer_kwargs["environment_factory"] = env_cls
+    trainer = GRPOTrainer(**trainer_kwargs)
+    trainer.train(resume_from_checkpoint=str(resume_path) if resume_path else None)
+
+    global_step = int(getattr(trainer.state, "global_step", 0))
+    summary["global_step"] = global_step
+    summary["use_vllm"] = effective_use_vllm
+    summary["handoff_ready"] = budget_cb.budget_reached
+    if budget_cb.budget_reached:
+        summary["status"] = "HANDOFF_READY"
+    else:
+        final_grpo_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(final_grpo_dir))
+        raw_tokenizer.save_pretrained(str(final_grpo_dir))
+        sync_final_artifact(
+            store=store,
+            local_dir=final_grpo_dir,
+            artifact_name="final_grpo_adapter",
+            run_id=run_id,
+            stage="grpo",
+            model_key=spec.key,
+            global_step=global_step,
+            elapsed_hours=round(budget_cb.elapsed_hours(), 4),
+        )
+        summary["status"] = "COMPLETED"
+        summary["final_adapter_dir"] = str(final_grpo_dir)
+
+        merged_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-merged"
+        model.save_pretrained_merged(str(merged_dir), raw_tokenizer, save_method="merged_16bit")
+        summary["merged_dir"] = str(merged_dir)
+        if export_gguf:
+            gguf_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-gguf"
+            model.save_pretrained_gguf(str(gguf_dir), raw_tokenizer, quantization_method="q4_k_m")
+            summary["gguf_dir"] = str(gguf_dir)
+
+    _write_summary(summary, summary_json)
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OpenMSP Stage 2 Multi-Turn GRPO / RLVR Trainer")
+    parser.add_argument("--model", default="qwen3-8b", choices=["qwen3-8b", "gemma4-12b"])
+    parser.add_argument("--sft-adapter", type=Path, default=None)
+    parser.add_argument("--output-dir", type=Path, default=Path("checkpoints/grpo"))
+    parser.add_argument("--run-id", default="openmsp-grpo-v1")
+    parser.add_argument("--train-scenarios", type=int, default=600)
+    parser.add_argument("--max-hours", type=float, default=22.5)
+    parser.add_argument("--max-steps", type=int, default=400)
+    parser.add_argument("--resume", default="auto")
+    parser.add_argument("--gcs-bucket", default=None)
+    parser.add_argument("--gcs-prefix", default="openmsp/grpo")
+    parser.add_argument("--hf-repo", default=None)
+    parser.add_argument("--vram-gb", type=float, default=None)
+    parser.add_argument("--no-gguf", action="store_true")
+    parser.add_argument("--no-vllm", action="store_true")
+    parser.add_argument("--summary-json", type=Path, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    result = run_grpo_training(
+        model_key=args.model,
+        sft_adapter_path=args.sft_adapter,
+        output_dir=args.output_dir,
+        run_id=args.run_id,
+        train_scenarios_count=args.train_scenarios,
+        max_hours=args.max_hours,
+        max_steps=args.max_steps,
+        resume=args.resume,
+        gcs_bucket=args.gcs_bucket,
+        gcs_prefix=args.gcs_prefix,
+        hf_repo_id=args.hf_repo,
+        vram_gb=args.vram_gb,
+        export_gguf=not args.no_gguf,
+        use_vllm=not args.no_vllm,
+        dry_run=args.dry_run,
+        summary_json=args.summary_json,
+    )
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

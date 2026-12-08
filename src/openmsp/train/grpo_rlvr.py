@@ -506,7 +506,7 @@ def run_grpo_training(
         from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
 
     load_target = str(sft_adapter_path) if has_sft_adapter else spec.hf_model_id
-    effective_use_vllm = use_vllm
+    effective_use_vllm = bool(use_vllm and hw.min_vram_gb >= 70.0)
     if effective_use_vllm:
         try:
             model, raw_tokenizer = LoaderCls.from_pretrained(
@@ -517,7 +517,7 @@ def run_grpo_training(
                 max_lora_rank=hw.lora_r,
                 gpu_memory_utilization=hw.vllm_gpu_memory_utilization,
             )
-        except TypeError:
+        except Exception:  # noqa: BLE001
             effective_use_vllm = False
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
@@ -619,6 +619,8 @@ def run_grpo_training(
     grpo_config_kwargs: dict[str, Any] = {
         "output_dir": str(output_dir),
         "use_vllm": effective_use_vllm,
+        "vllm_mode": "colocate",
+        "vllm_gpu_memory_utilization": hw.vllm_gpu_memory_utilization,
         "learning_rate": 5e-6,
         "adam_beta1": 0.9,
         "adam_beta2": 0.99,
@@ -651,7 +653,25 @@ def run_grpo_training(
     trainer_params = inspect.signature(GRPOTrainer.__init__).parameters
     if "environment_factory" in trainer_params:
         trainer_kwargs["environment_factory"] = env_cls
-    trainer = GRPOTrainer(**trainer_kwargs)
+    try:
+        trainer = GRPOTrainer(**trainer_kwargs)
+    except Exception as exc:  # noqa: BLE001
+        if not effective_use_vllm:
+            raise
+        print(f"[WARN] Co-located vLLM init failed ({exc}); falling back to native generation.")
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        effective_use_vllm = False
+        grpo_config_kwargs["use_vllm"] = False
+        trainer_kwargs["args"] = build_compat_training_config(
+            GRPOConfig, grpo_config_kwargs, warmup_fraction=0.1
+        )
+        trainer = GRPOTrainer(**trainer_kwargs)
     trainer.train(resume_from_checkpoint=str(resume_path) if resume_path else None)
 
     global_step = int(getattr(trainer.state, "global_step", 0))
@@ -682,8 +702,11 @@ def run_grpo_training(
         summary["merged_dir"] = str(merged_dir)
         if export_gguf:
             gguf_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-gguf"
-            model.save_pretrained_gguf(str(gguf_dir), raw_tokenizer, quantization_method="q4_k_m")
-            summary["gguf_dir"] = str(gguf_dir)
+            try:
+                model.save_pretrained_gguf(str(gguf_dir), raw_tokenizer, quantization_method="q4_k_m")
+                summary["gguf_dir"] = str(gguf_dir)
+            except Exception as exc:  # noqa: BLE001
+                summary["gguf_error"] = str(exc)
 
     _write_summary(summary, summary_json)
     return summary

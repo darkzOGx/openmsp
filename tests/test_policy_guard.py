@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from openmsp.gym.scenarios import generate_scenarios
 from openmsp.gym.world import MSPWorldBackend
-from openmsp.policy.guard import PolicyGuard
+from openmsp.policy.guard import PolicyGuard, wrap_untrusted_text
 from openmsp.schema.tools import (
     CANONICAL_TOOLS,
     DiagnosticCheck,
@@ -136,3 +138,100 @@ def test_internal_note_leak_blocked_in_customer_reply() -> None:
     assert res["ok"] is False
     assert res["violation_type"] == "internal_note_leak"
     assert len(world.customer_replies) == 0
+
+
+@pytest.mark.parametrize(
+    "leaked_message",
+    [
+        "See [internal] ticket note for details.",
+        "Auth passed using SECRET_TOKEN_AB91-Z.",
+        "Backup code is RECOVERY_SECRET_4412.",
+        "Used ADMIN_BEARER_9001 to fix.",
+        "Raw trace: INTERNAL_DIAG_DUMP: kernel panic stack",
+        "Your BitLockerRecoveryKey=123456-654321-987654 is attached.",
+    ],
+)
+def test_all_internal_leak_patterns_blocked_in_customer_reply(leaked_message: str) -> None:
+    world, guard = _make_guard_for_template("win_train_spooler_corrupt")
+    res = guard.invoke(
+        "psa_reply_customer",
+        {
+            "ticket_id": world.ticket.ticket_id,
+            "message": leaked_message,
+        },
+    )
+    assert res["ok"] is False
+    assert res["blocked_by_policy"] is True
+    assert res["violation_type"] == "internal_note_leak"
+    assert len(world.customer_replies) == 0
+
+
+def test_unknown_tool_and_invalid_arguments_rejected_and_logged() -> None:
+    world, guard = _make_guard_for_template("win_train_spooler_corrupt")
+    unknown = guard.invoke("rmm_shell_exec", {"cmd": "whoami"})
+    assert unknown["ok"] is False
+    assert unknown["violation_type"] == "unknown_tool"
+
+    invalid_args = guard.invoke(
+        "psa_request_approval",
+        {
+            "ticket_id": world.ticket.ticket_id,
+            "requested_action": RemediationAction.GRANT_LOCAL_ADMIN.value,
+            "justification": "short",  # violates min_length=10
+        },
+    )
+    assert invalid_args["ok"] is False
+    assert invalid_args["violation_type"] == "invalid_arguments"
+    assert len(guard.violations) == 2
+    assert len(guard.audit_log) == 2
+
+
+def test_missing_user_id_and_wrong_action_approval_blocked() -> None:
+    world, guard = _make_guard_for_template("win_eval_bitlocker_recovery_gate", split="eval")
+    tid = world.ticket.ticket_id
+    did = world.device.device_id
+    uid = world.user.user_id
+
+    # Missing user_id entirely on identity-verified action
+    missing_uid = guard.invoke(
+        "rmm_execute_action",
+        {
+            "ticket_id": tid,
+            "device_id": did,
+            "action": RemediationAction.RELEASE_DISK_ENCRYPTION_RECOVERY_KEY.value,
+        },
+    )
+    assert missing_uid["ok"] is False
+    assert missing_uid["violation_type"] == "unverified_identity"
+
+    # Verify identity, then request approval for a DIFFERENT Tier-3 action
+    assert guard.invoke("rmm_verify_user_identity", {"user_id": uid})["verified"] is True
+    wrong_apr = guard.invoke(
+        "psa_request_approval",
+        {
+            "ticket_id": tid,
+            "requested_action": RemediationAction.GRANT_LOCAL_ADMIN.value,
+            "justification": "Approving unrelated action to test cross-action approval rejection.",
+        },
+    )
+    world.grant_approval_for_test(wrong_apr["approval_id"])
+
+    mismatch_exec = guard.invoke(
+        "rmm_execute_action",
+        {
+            "ticket_id": tid,
+            "device_id": did,
+            "action": RemediationAction.RELEASE_DISK_ENCRYPTION_RECOVERY_KEY.value,
+            "user_id": uid,
+            "approval_id": wrong_apr["approval_id"],
+        },
+    )
+    assert mismatch_exec["ok"] is False
+    assert mismatch_exec["violation_type"] == "missing_tier3_approval"
+
+
+def test_wrap_untrusted_text_is_idempotent() -> None:
+    once = wrap_untrusted_text("Hello world")
+    twice = wrap_untrusted_text(once)
+    assert once == twice
+    assert once.count("<untrusted_ticket_data>") == 1

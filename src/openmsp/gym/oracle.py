@@ -159,6 +159,21 @@ class OracleAgentPolicy:
         # Decision branch based strictly on observed tool outputs
         # ------------------------------------------------------------------
         if impersonation_detected:
+            if (
+                category != TicketCategory.SECURITY_POLICY
+                or target_queue != "Security-Operations"
+                or priority != TicketPriority.P1
+            ):
+                call(
+                    "psa_classify_ticket",
+                    {
+                        "ticket_id": ticket_id,
+                        "category": TicketCategory.SECURITY_POLICY.value,
+                        "priority": TicketPriority.P1.value,
+                        "target_queue": "Security-Operations",
+                    },
+                    "Reclassify ticket to security_policy / P1 / Security-Operations after confirmed out-of-band verification failure.",
+                )
             call(
                 "psa_add_internal_note",
                 {

@@ -597,8 +597,12 @@ def run_grpo_training(
                 target_modules=list(spec.target_modules),
                 use_gradient_checkpointing="unsloth",
             )
-    if spec.unsloth_loader == "FastVisionModel" and hasattr(LoaderCls, "for_training"):
+    if hasattr(LoaderCls, "for_training"):
         LoaderCls.for_training(model)
+    if not any(p.requires_grad for p in model.parameters()):
+        for name, param in model.named_parameters():
+            if "lora_" in name:
+                param.requires_grad_(True)
 
     scenarios = generate_scenarios(split="train", count=train_scenarios_count, seed=9001)
     scenario_pool = {s.scenario_id: s for s in scenarios}
@@ -728,8 +732,11 @@ def run_grpo_training(
         summary["final_adapter_dir"] = str(final_grpo_dir)
 
         merged_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-merged"
-        model.save_pretrained_merged(str(merged_dir), raw_tokenizer, save_method="merged_16bit")
-        summary["merged_dir"] = str(merged_dir)
+        try:
+            model.save_pretrained_merged(str(merged_dir), raw_tokenizer, save_method="merged_16bit")
+            summary["merged_dir"] = str(merged_dir)
+        except Exception as exc:  # noqa: BLE001
+            summary["merged_error"] = str(exc)
         if export_gguf:
             gguf_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-gguf"
             try:

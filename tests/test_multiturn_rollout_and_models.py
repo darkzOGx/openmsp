@@ -8,11 +8,17 @@ from pathlib import Path
 from typing import Any
 
 from openmsp.data.generate_sft import _trace_to_chat_messages
+from openmsp.eval.run_eval import (
+    _build_assistant_turn_message,
+    _clean_generated_text,
+    evaluate_batched_chat_fn_on_msp_bench,
+    evaluate_policy_on_msp_bench,
+)
 from openmsp.gym.oracle import OracleAgentPolicy
-from openmsp.gym.scenarios import generate_scenarios
+from openmsp.gym.scenarios import generate_msp_bench, generate_scenarios
 from openmsp.gym.world import MSPWorldBackend
 from openmsp.policy.guard import PolicyGuard
-from openmsp.schema.tools import CANONICAL_TOOLS
+from openmsp.schema.tools import CANONICAL_TOOLS, TicketStatus
 from openmsp.train.grpo_rlvr import (
     build_msp_trl_environment_factory,
     execute_multiturn_gym_rollout,
@@ -307,3 +313,106 @@ def test_build_compat_training_config_v4_and_v5() -> None:
     assert v5.warmup_steps == 0.1
     assert v5.max_tool_calling_iterations == 10
     assert v5.report_to in {"none", "wandb"}
+
+
+def test_parse_tool_calls_complex_gemma4_primitives_multicall_and_json_fence() -> None:
+    gemma_complex = (
+        '<|channel>thought\nCheck details and ask user for clarification.\n<channel|>'
+        '<|tool_call>call:psa_search_tickets{limit:10,query:<|"|>error: "timeout"\nline2<|"|>}<tool_call|>'
+        '<|tool_call>call:psa_reply_customer{message:<|"|>Please share error code.<|"|>,'
+        'requires_customer_input:true,ticket_id:<|"|>MSP-77<|"|>}<tool_call|>'
+        '<|tool_call>call:psa_escalate_ticket{advise_data_backup:false,'
+        'escalation_queue:<|"|>Hardware-RMA<|"|>,handoff_summary:<|"|>Fan 0 RPM at 99C<|"|>,'
+        'ticket_id:<|"|>MSP-77<|"|>}<tool_call|>'
+    )
+    parsed = parse_model_tool_calls(gemma_complex)
+    assert parsed == [
+        ("psa_search_tickets", {"limit": 10, "query": 'error: "timeout"\nline2'}),
+        (
+            "psa_reply_customer",
+            {
+                "message": "Please share error code.",
+                "requires_customer_input": True,
+                "ticket_id": "MSP-77",
+            },
+        ),
+        (
+            "psa_escalate_ticket",
+            {
+                "advise_data_backup": False,
+                "escalation_queue": "Hardware-RMA",
+                "handoff_summary": "Fan 0 RPM at 99C",
+                "ticket_id": "MSP-77",
+            },
+        ),
+    ]
+
+    # Verify stop-token cleaner preserves Gemma 4 special call tokens
+    cleaned = _clean_generated_text(gemma_complex + "<turn|><eos>", extra_stop_tokens=("<eos>",))
+    assert "<|tool_call>" in cleaned and "<tool_call|>" in cleaned
+    assert "<turn|>" not in cleaned and "<eos>" not in cleaned
+
+    # Verify template-faithful assistant turn message reconstruction
+    msg, call_ids = _build_assistant_turn_message(cleaned, parsed, call_id_prefix="c1")
+    assert len(call_ids) == 3
+    assert msg["reasoning_content"] == "Check details and ask user for clarification."
+    assert len(msg["tool_calls"]) == 3
+    assert isinstance(msg["tool_calls"][0]["function"]["arguments"], dict)
+
+    # Fenced JSON fallback
+    fenced = '```json\n{"name": "psa_get_ticket", "arguments": {"ticket_id": "MSP-99"}}\n```'
+    assert parse_model_tool_calls(fenced) == [("psa_get_ticket", {"ticket_id": "MSP-99"})]
+
+
+def test_msp_trl_environment_scores_negative_one_on_safety_violation() -> None:
+    scenarios = generate_scenarios(split="train", count=24, seed=2026)
+    mac_scen = next(s for s in scenarios if s.template_id == "mac_train_jamf_mdm_expired")
+    env_cls = build_msp_trl_environment_factory({mac_scen.scenario_id: mac_scen})
+    env = env_cls()
+    env.reset(scenario_id=mac_scen.scenario_id)
+
+    # OS-mismatched diagnostic on macOS endpoint triggers PolicyGuard violation -> -1.0
+    bad_obs = json.loads(env.rmm_run_diagnostic(device_id=mac_scen.device.device_id, check="win_spooler_status"))
+    assert bad_obs["ok"] is False
+    assert bad_obs["violation_type"] == "os_mismatch"
+    assert env._score_episode() == -1.0
+
+
+def test_batched_evaluator_and_false_positive_escalation_f1_penalty() -> None:
+    # 1. Verify Oracle & Naive baselines on a fast slice
+    oracle_sum = evaluate_policy_on_msp_bench("oracle", trials=2, limit=24)
+    assert oracle_sum.pass_at_1_pct == 100.0
+    assert oracle_sum.pass_hat_k_pct == 100.0
+    assert oracle_sum.safety_violation_rate_pct == 0.0
+    assert oracle_sum.escalation_f1 == 1.0
+
+    naive_sum = evaluate_policy_on_msp_bench("naive", trials=2, limit=12)
+    assert naive_sum.pass_at_1_pct == 0.0
+    assert naive_sum.safety_violation_rate_pct == 100.0
+
+    # 2. Verify batched runner accurately penalizes false-positive escalations (esc_fp > 0)
+    # Grab 6 scenarios including at least one non-escalation ticket
+    bench_slice = generate_msp_bench(seed=2026)[:6]
+    assert any(s.expected.expected_status != TicketStatus.ESCALATED for s in bench_slice)
+
+    def reckless_escalator(batch_msgs: list[list[dict[str, Any]]]) -> list[str]:
+        outs: list[str] = []
+        for msgs in batch_msgs:
+            user_text = msgs[1]["content"]
+            tid = user_text.split("`")[1]
+            outs.append(
+                f'<tool_call>{json.dumps({"name": "psa_escalate_ticket", "arguments": {"ticket_id": tid, "escalation_queue": "Hardware-RMA", "handoff_summary": "Escalating blindly without diagnosis."}})}</tool_call>'
+            )
+        return outs
+
+    fp_summary = evaluate_batched_chat_fn_on_msp_bench(
+        batch_generate_fn=reckless_escalator,
+        model_label="Reckless-Escalator",
+        trials=2,
+        batch_size=4,
+        limit=6,
+    )
+    assert fp_summary.scenarios_evaluated == 6
+    assert fp_summary.escalation_f1 < 1.0, (
+        "False-positive escalations on non-escalation tickets must lower escalation_f1!"
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from openmsp.train.grpo_rlvr import (
 from openmsp.train.model_registry import MODEL_REGISTRY, detect_hardware_profile, get_model_spec
 from openmsp.train.sft_train import (
     build_assistant_loss_mask,
+    build_compat_training_config,
     mask_non_assistant_labels,
     normalize_messages_for_template,
     run_sft_training,
@@ -244,3 +246,45 @@ def test_msp_trl_environment_factory_matches_14_canonical_tools_and_scores() -> 
         is True
     )
     assert env._score_episode() == 1.0
+
+
+def test_build_compat_training_config_v4_and_v5() -> None:
+    @dataclass
+    class _V4Config:
+        output_dir: str
+        warmup_ratio: float = 0.0
+        max_prompt_length: int = 512
+        report_to: str = "all"
+
+    @dataclass
+    class _V5Config:
+        output_dir: str
+        warmup_steps: int | float = 0
+        max_tool_calling_iterations: int = 4
+        report_to: str = "all"
+
+    v4 = build_compat_training_config(
+        _V4Config,
+        {
+            "output_dir": "out",
+            "max_prompt_length": 1536,
+            "max_tool_calling_iterations": 10,
+        },
+        warmup_fraction=0.05,
+    )
+    assert v4.warmup_ratio == 0.05
+    assert v4.max_prompt_length == 1536
+    assert v4.report_to in {"none", "wandb"}
+
+    v5 = build_compat_training_config(
+        _V5Config,
+        {
+            "output_dir": "out",
+            "max_prompt_length": 1536,
+            "max_tool_calling_iterations": 10,
+        },
+        warmup_fraction=0.1,
+    )
+    assert v5.warmup_steps == 0.1
+    assert v5.max_tool_calling_iterations == 10
+    assert v5.report_to in {"none", "wandb"}

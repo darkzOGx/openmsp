@@ -25,6 +25,7 @@ from openmsp.train.checkpoint_manager import (
     sync_final_artifact,
 )
 from openmsp.train.model_registry import detect_hardware_profile, get_model_spec
+from openmsp.train.sft_train import build_compat_training_config
 
 _HERMES_TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _GEMMA4_CALL_RE = re.compile(
@@ -531,6 +532,11 @@ def run_grpo_training(
         )
 
     text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
+    if (
+        getattr(text_tokenizer, "pad_token", None) is None
+        and getattr(text_tokenizer, "eos_token", None) is not None
+    ):
+        text_tokenizer.pad_token = text_tokenizer.eos_token
     if not has_sft_adapter:
         if spec.unsloth_loader == "FastVisionModel":
             vision_peft_kwargs: dict[str, Any] = {
@@ -617,7 +623,6 @@ def run_grpo_training(
         "adam_beta1": 0.9,
         "adam_beta2": 0.99,
         "weight_decay": 0.1,
-        "warmup_ratio": 0.1,
         "lr_scheduler_type": "cosine",
         "logging_steps": 1,
         "per_device_train_batch_size": 1,
@@ -625,6 +630,7 @@ def run_grpo_training(
         "num_generations": hw.grpo_num_generations,
         "max_prompt_length": 1536,
         "max_completion_length": 2048,
+        "max_tool_calling_iterations": 10,
         "max_steps": max_steps,
         "save_strategy": "steps",
         "save_steps": effective_save_steps,
@@ -632,10 +638,7 @@ def run_grpo_training(
         "bf16": hw.bf16,
         "seed": 2026,
     }
-    config_params = inspect.signature(GRPOConfig.__init__).parameters
-    if "max_tool_calling_iterations" in config_params:
-        grpo_config_kwargs["max_tool_calling_iterations"] = 10
-    grpo_args = GRPOConfig(**grpo_config_kwargs)
+    grpo_args = build_compat_training_config(GRPOConfig, grpo_config_kwargs, warmup_fraction=0.1)
 
     trainer_kwargs: dict[str, Any] = {
         "model": model,

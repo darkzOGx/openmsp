@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -119,6 +121,27 @@ def _write_summary(summary: dict[str, Any], summary_json: Path | None) -> None:
         summary_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
+def build_compat_training_config(
+    config_cls: type[Any],
+    base_kwargs: dict[str, Any],
+    warmup_fraction: float,
+) -> Any:
+    """Build SFTConfig/GRPOConfig compatibly across Transformers v4 & v5 and TRL releases."""
+    params = inspect.signature(config_cls.__init__).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    resolved = dict(base_kwargs)
+    resolved.setdefault("report_to", "wandb" if os.environ.get("WANDB_API_KEY") else "none")
+    if "warmup_ratio" in params:
+        resolved["warmup_ratio"] = warmup_fraction
+    elif "warmup_steps" in params or has_var_kw:
+        resolved["warmup_steps"] = warmup_fraction
+
+    if not has_var_kw:
+        resolved = {k: v for k, v in resolved.items() if k in params}
+    return config_cls(**resolved)
+
+
 def run_sft_training(
     model_key: str = "qwen3-8b",
     dataset_path: Path = Path("data/artifacts/sft_train.jsonl"),
@@ -200,6 +223,11 @@ def run_sft_training(
         load_in_4bit=hw.load_in_4bit,
     )
     text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
+    if (
+        getattr(text_tokenizer, "pad_token", None) is None
+        and getattr(text_tokenizer, "eos_token", None) is not None
+    ):
+        text_tokenizer.pad_token = text_tokenizer.eos_token
 
     if spec.unsloth_loader == "FastVisionModel":
         vision_peft_kwargs: dict[str, Any] = {
@@ -283,22 +311,25 @@ def run_sft_training(
     )
 
     effective_save_steps = max(1, min(50, max_steps // 2)) if max_steps > 0 else 50
-    sft_args = SFTConfig(
-        output_dir=str(output_dir),
-        per_device_train_batch_size=hw.sft_batch_size,
-        gradient_accumulation_steps=hw.sft_grad_accum,
-        num_train_epochs=num_train_epochs,
-        max_steps=max_steps,
-        learning_rate=2e-4,
-        lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
-        bf16=hw.bf16,
-        logging_steps=5,
-        save_strategy="steps",
-        save_steps=effective_save_steps,
-        save_total_limit=3,
-        max_length=spec.max_seq_length,
-        seed=2026,
+    sft_args = build_compat_training_config(
+        SFTConfig,
+        {
+            "output_dir": str(output_dir),
+            "per_device_train_batch_size": hw.sft_batch_size,
+            "gradient_accumulation_steps": hw.sft_grad_accum,
+            "num_train_epochs": num_train_epochs,
+            "max_steps": max_steps,
+            "learning_rate": 2e-4,
+            "lr_scheduler_type": "cosine",
+            "bf16": hw.bf16,
+            "logging_steps": 5,
+            "save_strategy": "steps",
+            "save_steps": effective_save_steps,
+            "save_total_limit": 3,
+            "max_length": spec.max_seq_length,
+            "seed": 2026,
+        },
+        warmup_fraction=0.05,
     )
 
     trainer = SFTTrainer(

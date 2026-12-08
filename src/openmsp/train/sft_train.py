@@ -182,13 +182,16 @@ def run_sft_training(
     )
     final_adapter_dir = output_dir / "final_sft_adapter"
 
+    effective_load_in_4bit = bool(
+        hw.load_in_4bit or (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0)
+    )
     summary: dict[str, Any] = {
         "stage": "sft",
         "model_key": spec.key,
         "hf_model_id": spec.hf_model_id,
         "license": spec.license,
         "hardware_profile": hw.name,
-        "load_in_4bit": hw.load_in_4bit,
+        "load_in_4bit": effective_load_in_4bit,
         "lora_r": hw.lora_r,
         "max_hours": max_hours,
         "resume_checkpoint": None,
@@ -225,6 +228,7 @@ def run_sft_training(
     from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
 
     if spec.unsloth_loader == "FastVisionModel":
+        os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
         from unsloth import FastVisionModel as LoaderCls  # type: ignore[import-not-found]
     else:
         from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
@@ -232,7 +236,7 @@ def run_sft_training(
     model, raw_tokenizer = LoaderCls.from_pretrained(
         model_name=spec.hf_model_id,
         max_seq_length=spec.max_seq_length,
-        load_in_4bit=hw.load_in_4bit,
+        load_in_4bit=effective_load_in_4bit,
     )
     text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
     if (
@@ -333,7 +337,7 @@ def run_sft_training(
         budget_callback=budget_cb,
     )
 
-    effective_save_steps = max(1, min(50, max_steps // 2)) if max_steps > 0 else 50
+    effective_save_steps = max(1, min(50, max_steps // 2)) if max_steps > 0 else 200
     sft_args = build_compat_training_config(
         SFTConfig,
         {
@@ -344,6 +348,7 @@ def run_sft_training(
             "max_steps": max_steps,
             "learning_rate": 2e-4,
             "lr_scheduler_type": "cosine",
+            "optim": "adamw_8bit",
             "bf16": hw.bf16,
             "logging_steps": 5,
             "save_strategy": "steps",

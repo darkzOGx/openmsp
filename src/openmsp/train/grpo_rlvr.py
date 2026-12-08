@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -524,19 +525,25 @@ def run_grpo_training(
     from datasets import Dataset  # type: ignore[import-not-found]
     from trl import GRPOConfig, GRPOTrainer  # type: ignore[import-not-found]
 
+    effective_load_in_4bit = bool(
+        hw.load_in_4bit or (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0)
+    )
     if spec.unsloth_loader == "FastVisionModel":
+        os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
         from unsloth import FastVisionModel as LoaderCls  # type: ignore[import-not-found]
     else:
         from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
 
     load_target = str(sft_adapter_path) if has_sft_adapter else spec.hf_model_id
-    effective_use_vllm = bool(use_vllm and hw.min_vram_gb >= 70.0)
+    effective_use_vllm = bool(
+        use_vllm and hw.min_vram_gb >= 70.0 and spec.unsloth_loader != "FastVisionModel"
+    )
     if effective_use_vllm:
         try:
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=hw.load_in_4bit,
+                load_in_4bit=effective_load_in_4bit,
                 fast_inference=True,
                 max_lora_rank=hw.lora_r,
                 gpu_memory_utilization=hw.vllm_gpu_memory_utilization,
@@ -546,13 +553,13 @@ def run_grpo_training(
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=hw.load_in_4bit,
+                load_in_4bit=effective_load_in_4bit,
             )
     else:
         model, raw_tokenizer = LoaderCls.from_pretrained(
             model_name=load_target,
             max_seq_length=spec.max_seq_length,
-            load_in_4bit=hw.load_in_4bit,
+            load_in_4bit=effective_load_in_4bit,
         )
 
     text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
@@ -650,6 +657,7 @@ def run_grpo_training(
         "adam_beta2": 0.99,
         "weight_decay": 0.1,
         "lr_scheduler_type": "cosine",
+        "optim": "adamw_8bit",
         "logging_steps": 1,
         "per_device_train_batch_size": 1,
         "gradient_accumulation_steps": 4,

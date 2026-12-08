@@ -863,6 +863,9 @@ def build_msp_multiturn_rollout_func(
                     ep.comp_ids.extend(suffix_ids)
                     ep.env_mask.extend([0] * len(suffix_ids))
 
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         rewards: list[float] = []
         default_tok = int(getattr(text_tokenizer, "eos_token_id", 0) or 0)
         for ep in episodes:
@@ -1015,11 +1018,19 @@ def run_grpo_training(
                 load_in_4bit=hw.load_in_4bit,
             )
     else:
-        model, raw_tokenizer = LoaderCls.from_pretrained(
-            model_name=load_target,
-            max_seq_length=spec.max_seq_length,
-            load_in_4bit=hw.load_in_4bit,
-        )
+        try:
+            model, raw_tokenizer = LoaderCls.from_pretrained(
+                model_name=load_target,
+                max_seq_length=spec.max_seq_length,
+                load_in_4bit=hw.load_in_4bit,
+                use_gradient_checkpointing="unsloth",
+            )
+        except TypeError:
+            model, raw_tokenizer = LoaderCls.from_pretrained(
+                model_name=load_target,
+                max_seq_length=spec.max_seq_length,
+                load_in_4bit=hw.load_in_4bit,
+            )
 
     text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
     if (
@@ -1059,7 +1070,10 @@ def run_grpo_training(
                 use_gradient_checkpointing="unsloth",
             )
     if hasattr(LoaderCls, "for_training"):
-        LoaderCls.for_training(model)
+        try:
+            LoaderCls.for_training(model, use_gradient_checkpointing="unsloth")
+        except TypeError:
+            LoaderCls.for_training(model)
     if not any(p.requires_grad for p in model.parameters()):
         for name, param in model.named_parameters():
             if "lora_" in name:

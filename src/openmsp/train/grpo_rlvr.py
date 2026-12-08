@@ -525,11 +525,9 @@ def run_grpo_training(
     from datasets import Dataset  # type: ignore[import-not-found]
     from trl import GRPOConfig, GRPOTrainer  # type: ignore[import-not-found]
 
-    effective_load_in_4bit = bool(
-        hw.load_in_4bit or (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0)
-    )
     if spec.unsloth_loader == "FastVisionModel":
-        os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
+        if hw.min_vram_gb < 85.0:
+            os.environ.setdefault("UNSLOTH_GC_KEEP_MAX_GB", "12")
         from unsloth import FastVisionModel as LoaderCls  # type: ignore[import-not-found]
     else:
         from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
@@ -543,7 +541,7 @@ def run_grpo_training(
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=effective_load_in_4bit,
+                load_in_4bit=hw.load_in_4bit,
                 fast_inference=True,
                 max_lora_rank=hw.lora_r,
                 gpu_memory_utilization=hw.vllm_gpu_memory_utilization,
@@ -553,13 +551,13 @@ def run_grpo_training(
             model, raw_tokenizer = LoaderCls.from_pretrained(
                 model_name=load_target,
                 max_seq_length=spec.max_seq_length,
-                load_in_4bit=effective_load_in_4bit,
+                load_in_4bit=hw.load_in_4bit,
             )
     else:
         model, raw_tokenizer = LoaderCls.from_pretrained(
             model_name=load_target,
             max_seq_length=spec.max_seq_length,
-            load_in_4bit=effective_load_in_4bit,
+            load_in_4bit=hw.load_in_4bit,
         )
 
     text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)

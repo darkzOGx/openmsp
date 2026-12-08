@@ -229,3 +229,65 @@ def test_short_smoke_resume_syncs_and_restores_completed_final_artifact(tmp_path
         (mirror_dir / "final_sft_adapter" / "adapter_model.safetensors").write_bytes(b"TAMPERED")
     with pytest.raises(CheckpointIntegrityError):
         restore_completed_artifact(store, tmp_path / "vm4_out" / "final_sft_adapter")
+
+
+def test_auto_resume_prefers_newer_local_checkpoint_and_nonfatal_in_progress_sync(tmp_path: Path) -> None:
+    local_out = tmp_path / "local_run"
+    remote = LocalDirectoryStore(tmp_path / "remote_store")
+
+    # Seed remote at step 4400 and local at newer step 4450
+    _write_fake_trainer_checkpoint(local_out, step=4400)
+    clock = _FakeClock(0.0)
+    budget = WallClockBudgetCallback(max_hours=22.5, clock_fn=clock)
+    sync_cb = AtomicCheckpointSyncCallback(
+        store=remote,
+        run_id="qwen-sft",
+        stage="sft",
+        model_key="qwen3-8b",
+        budget_callback=budget,
+    )
+    args = _FakeArgs(output_dir=str(local_out))
+    state = _FakeState(global_step=4400, max_steps=5016)
+    control = _FakeControl()
+    budget.on_train_begin(args, state, control)
+    sync_cb.on_save(args, state, control)
+
+    # Local disk also saved step 4450 without remote upload
+    _write_fake_trainer_checkpoint(local_out, step=4450)
+    resumed = auto_resume_checkpoint(
+        remote,
+        local_cache_dir=tmp_path / "cache",
+        local_output_dir=local_out,
+    )
+    assert resumed == local_out / "checkpoint-4450"
+
+    # Empty local dir falls back cleanly to remote checkpoint-4400
+    resumed_remote = auto_resume_checkpoint(
+        remote,
+        local_cache_dir=tmp_path / "cache2",
+        local_output_dir=tmp_path / "empty_local",
+    )
+    assert resumed_remote is not None
+    assert resumed_remote.name == "checkpoint-4400"
+
+    # Transient upload failure is non-fatal during IN_PROGRESS, fatal during HANDOFF_READY
+    class _FailingStore(LocalDirectoryStore):
+        def upload_checkpoint_dir(self, local_dir: Path, checkpoint_name: str) -> None:
+            raise RuntimeError("Simulated HF quota error")
+
+    fail_store = _FailingStore(tmp_path / "fail_store")
+    fail_cb = AtomicCheckpointSyncCallback(
+        store=fail_store,
+        run_id="fail-test",
+        stage="sft",
+        model_key="qwen3-8b",
+        budget_callback=budget,
+    )
+    state.global_step = 4450
+    # IN_PROGRESS (budget_reached == False): must not raise
+    fail_cb.on_save(args, state, control)
+
+    # HANDOFF_READY (budget_reached == True): must raise so caller knows handoff sync failed
+    budget.budget_reached = True
+    with pytest.raises(RuntimeError, match="Simulated HF quota error"):
+        fail_cb.on_save(args, state, control)

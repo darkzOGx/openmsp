@@ -8,6 +8,7 @@ import os
 import shutil
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -185,12 +186,16 @@ class HFHubCheckpointStore:
 
     def upload_checkpoint_dir(self, local_dir: Path, checkpoint_name: str) -> None:
         api = self._get_api()
-        api.upload_folder(
-            folder_path=str(local_dir),
-            repo_id=self.repo_id,
-            path_in_repo=f"{self.path_prefix}/{checkpoint_name}",
-            commit_message=f"Sync verified checkpoint {checkpoint_name}",
-        )
+        upload_kwargs: dict[str, Any] = {
+            "folder_path": str(local_dir),
+            "repo_id": self.repo_id,
+            "path_in_repo": f"{self.path_prefix}/{checkpoint_name}",
+            "commit_message": f"Sync verified checkpoint {checkpoint_name}",
+        }
+        if checkpoint_name.startswith(("checkpoint-", "final_")):
+            # Prune superseded intermediate checkpoint-* folders in the same commit to prevent HF quota bloat
+            upload_kwargs["delete_patterns"] = [f"{self.path_prefix}/checkpoint-*/**"]
+        api.upload_folder(**upload_kwargs)
 
     def write_manifest(self, manifest: CheckpointManifest) -> None:
         api = self._get_api()
@@ -200,6 +205,8 @@ class HFHubCheckpointStore:
             repo_id=self.repo_id,
             commit_message=f"Update manifest step={manifest.global_step} status={manifest.status}",
         )
+        with suppress(Exception):
+            api.super_squash_history(repo_id=self.repo_id, repo_type="model")
 
     def read_manifest(self) -> CheckpointManifest | None:
         from huggingface_hub import hf_hub_download
@@ -261,16 +268,42 @@ class CompositeCheckpointStore:
         raise RuntimeError(f"All backing stores failed to download '{checkpoint_name}': {last_err}")
 
 
+def find_latest_local_checkpoint(output_dir: Path) -> tuple[int, Path] | None:
+    """Return (global_step, path) for the highest complete local checkpoint-* dir in output_dir."""
+    root = Path(output_dir)
+    if not root.exists():
+        return None
+    best: tuple[int, Path] | None = None
+    for entry in root.iterdir():
+        if not entry.is_dir() or not entry.name.startswith("checkpoint-"):
+            continue
+        suffix = entry.name.removeprefix("checkpoint-")
+        if not suffix.isdigit():
+            continue
+        if not (entry / "trainer_state.json").exists() or not (entry / "adapter_model.safetensors").exists():
+            continue
+        step = int(suffix)
+        if best is None or step > best[0]:
+            best = (step, entry)
+    return best
+
+
 def auto_resume_checkpoint(
     store: CheckpointStoreProtocol,
     local_cache_dir: Path,
     allow_completed: bool = False,
+    local_output_dir: Path | None = None,
 ) -> Path | None:
-    """Download and SHA-256-verify the latest remote checkpoint for deterministic Colab resume."""
+    """Resume from the newest valid local checkpoint or SHA-256-verified remote checkpoint."""
+    local_hit = find_latest_local_checkpoint(local_output_dir) if local_output_dir is not None else None
     manifest = store.read_manifest()
-    if manifest is None:
+    if manifest is not None and manifest.status == "COMPLETED" and not allow_completed:
         return None
-    if manifest.status == "COMPLETED" and not allow_completed:
+    if local_hit is not None:
+        local_step, local_path = local_hit
+        if manifest is None or local_step >= manifest.global_step:
+            return local_path
+    if manifest is None:
         return None
 
     local_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -432,7 +465,6 @@ class AtomicCheckpointSyncCallback(_BaseCallback):
             return control
 
         hashes = compute_checkpoint_sha256(ckpt_dir)
-        self.store.upload_checkpoint_dir(ckpt_dir, ckpt_name)
         status: Literal["IN_PROGRESS", "HANDOFF_READY", "COMPLETED"] = (
             "HANDOFF_READY" if self.budget_callback.budget_reached else "IN_PROGRESS"
         )
@@ -446,8 +478,20 @@ class AtomicCheckpointSyncCallback(_BaseCallback):
             status=status,
             files_sha256=hashes,
         )
-        self.store.write_manifest(manifest)
-        self.last_manifest = manifest
+        if self.budget_callback.budget_reached:
+            self.store.upload_checkpoint_dir(ckpt_dir, ckpt_name)
+            self.store.write_manifest(manifest)
+            self.last_manifest = manifest
+        else:
+            try:
+                self.store.upload_checkpoint_dir(ckpt_dir, ckpt_name)
+                self.store.write_manifest(manifest)
+                self.last_manifest = manifest
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[WARN] Non-fatal remote checkpoint sync warning for {ckpt_name}: {exc}",
+                    flush=True,
+                )
         return control
 
     def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:

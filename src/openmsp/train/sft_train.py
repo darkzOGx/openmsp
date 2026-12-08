@@ -219,7 +219,11 @@ def run_sft_training(
 
     resume_path: Path | None = None
     if resume == "auto":
-        resume_path = auto_resume_checkpoint(store, local_cache_dir=output_dir / "_resume_cache")
+        resume_path = auto_resume_checkpoint(
+            store,
+            local_cache_dir=output_dir / "_resume_cache",
+            local_output_dir=output_dir,
+        )
     elif resume and resume.lower() != "none":
         resume_path = Path(resume)
 

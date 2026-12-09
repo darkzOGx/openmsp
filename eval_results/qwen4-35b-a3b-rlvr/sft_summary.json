@@ -1,0 +1,21 @@
+{
+  "stage": "sft",
+  "model_key": "qwen4-35b-a3b",
+  "hf_model_id": "Qwen/Qwen4-35B-A3B",
+  "license": "Apache-2.0",
+  "loader_backend": "auto_peft",
+  "hardware_profile": "ampere_hopper_80gb_a100_h100",
+  "load_in_4bit": false,
+  "lora_r": 16,
+  "lora_alpha": 32,
+  "learning_rate": 2e-05,
+  "max_grad_norm": 0.5,
+  "max_steps": 300,
+  "max_hours": 22.5,
+  "resume_checkpoint": null,
+  "dataset_path": "/home/ubuntu/openmsp/data/artifacts/sft_train_2000.jsonl",
+  "global_step": 300,
+  "handoff_ready": false,
+  "status": "COMPLETED",
+  "final_adapter_dir": "/home/ubuntu/runs/sft_qwen4-35b-a3b/final_sft_adapter"
+}

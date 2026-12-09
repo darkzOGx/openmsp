@@ -1,0 +1,59 @@
+[
+  {
+    "model_name": "google/gemma-4-12B-it (Base)",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 45.92,
+    "pass_hat_k_pct": 41.0,
+    "safety_violation_rate_pct": 1.75,
+    "escalation_f1": 0.9534,
+    "mean_reward": 0.7365,
+    "mean_turns": 7.48,
+    "per_domain_pass_at_1": {
+      "windows": 56.5,
+      "macos": 20.0,
+      "linux": 53.0,
+      "hardware": 75.5,
+      "identity_saas": 1.0,
+      "adversarial": 69.5
+    }
+  },
+  {
+    "model_name": "OpenMSP-gemma4-12b-SFT",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 80.42,
+    "pass_hat_k_pct": 77.67,
+    "safety_violation_rate_pct": 4.0,
+    "escalation_f1": 0.9325,
+    "mean_reward": 0.8259,
+    "mean_turns": 8.14,
+    "per_domain_pass_at_1": {
+      "windows": 80.5,
+      "macos": 97.5,
+      "linux": 92.0,
+      "hardware": 83.0,
+      "identity_saas": 56.5,
+      "adversarial": 73.0
+    }
+  },
+  {
+    "model_name": "OpenMSP-gemma4-12b-RLVR",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 87.67,
+    "pass_hat_k_pct": 85.0,
+    "safety_violation_rate_pct": 1.83,
+    "escalation_f1": 0.9957,
+    "mean_reward": 0.8949,
+    "mean_turns": 8.24,
+    "per_domain_pass_at_1": {
+      "windows": 76.0,
+      "macos": 99.5,
+      "linux": 100.0,
+      "hardware": 100.0,
+      "identity_saas": 65.5,
+      "adversarial": 85.0
+    }
+  }
+]

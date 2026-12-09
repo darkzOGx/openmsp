@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from openmsp.data.generate_sft import _trace_to_chat_messages
 from openmsp.eval.run_eval import (
@@ -27,24 +30,34 @@ from openmsp.train.grpo_rlvr import (
     execute_multiturn_gym_rollout,
     parse_model_tool_calls,
     render_sft_aligned_prompt,
+    render_tool_observation_suffix_ids,
     resolve_eos_token_ids,
     run_grpo_training,
 )
-from openmsp.train.model_registry import MODEL_REGISTRY, detect_hardware_profile, get_model_spec
+from openmsp.train.model_registry import (
+    MODEL_REGISTRY,
+    QWEN4_LORA_TARGET_REGEX,
+    detect_hardware_profile,
+    get_model_spec,
+)
+from openmsp.train.qwen4_merge_fp8 import merge_qwen4_lora_into_fp8
 from openmsp.train.sft_train import (
     build_assistant_loss_mask,
     build_compat_training_config,
     mask_non_assistant_labels,
     normalize_messages_for_template,
+    pad_pretokenized_sft_batch,
     run_sft_training,
+    tokenize_qwen4_trajectory_full,
     tokenize_trajectory_assistant_steps,
 )
 
 
 def test_model_registry_apache2_qwen3_and_gemma4() -> None:
-    assert set(MODEL_REGISTRY) == {"qwen3-8b", "gemma4-12b"}
+    assert set(MODEL_REGISTRY) == {"qwen3-8b", "gemma4-12b", "qwen4-35b-a3b"}
     qwen = get_model_spec("qwen3-8b")
     gemma = get_model_spec("gemma4-12b")
+    qwen4 = get_model_spec("qwen4-35b-a3b")
     assert qwen.license == "Apache-2.0"
     assert qwen.hf_model_id == "Qwen/Qwen3-8B"
     assert qwen.vllm_tool_parser == "hermes"
@@ -61,6 +74,48 @@ def test_model_registry_apache2_qwen3_and_gemma4() -> None:
     assert gemma.sft_max_grad_norm == 0.5
     assert gemma.default_sft_max_steps == 1000
     assert gemma.default_grpo_max_steps == 120
+
+    assert qwen4.license == "Apache-2.0"
+    assert qwen4.hf_model_id == "Qwen/Qwen4-35B-A3B"
+    assert qwen4.fp8_eval_model_id == "Qwen/Qwen4-35B-A3B-FP8"
+    assert qwen4.loader_backend == "auto_peft"
+    assert qwen4.trust_remote_code is True
+    assert qwen4.reasoning_effort == "low"
+    assert qwen4.lora_r_override == 16
+    assert qwen4.lora_alpha_override == 32
+    assert qwen4.sft_learning_rate == 2e-5
+    assert qwen4.sft_max_grad_norm == 0.5
+    assert qwen4.default_sft_max_steps == 300
+    assert qwen4.default_grpo_max_steps == 60
+    assert qwen4.grpo_learning_rate == 2e-6
+    assert qwen4.grpo_beta == 0.02
+    assert qwen4.grpo_per_turn_max_new_tokens == 512
+    assert qwen4.target_modules == (QWEN4_LORA_TARGET_REGEX,)
+
+    positive_targets = [
+        "model.language_model.layers.3.self_attn.q_proj",
+        "model.language_model.layers.3.self_attn.k_proj",
+        "model.language_model.layers.3.self_attn.v_proj",
+        "model.language_model.layers.3.self_attn.o_proj",
+        "model.language_model.layers.0.linear_attn.in_proj_qkv",
+        "model.language_model.layers.0.linear_attn.in_proj_z",
+        "model.language_model.layers.0.linear_attn.out_proj",
+        "model.language_model.layers.39.mlp.shared_expert.gate_proj",
+        "model.language_model.layers.39.mlp.shared_expert.up_proj",
+        "model.language_model.layers.39.mlp.shared_expert.down_proj",
+    ]
+    for name in positive_targets:
+        assert re.fullmatch(QWEN4_LORA_TARGET_REGEX, name) is not None, f"Should match: {name}"
+
+    negative_targets = [
+        "mtp.layers.0.self_attn.q_proj",
+        "model.visual.blocks.0.attn.qkv",
+        "model.language_model.layers.1.ple.table",
+        "model.language_model.layers.12.mlp.experts.0.gate_proj",
+        "model.language_model.layers.12.mlp.shared_expert_gate",
+    ]
+    for name in negative_targets:
+        assert re.fullmatch(QWEN4_LORA_TARGET_REGEX, name) is None, f"Should NOT match: {name}"
 
 
 def test_hardware_profile_selection_by_vram() -> None:
@@ -616,3 +671,584 @@ def test_gemma4_prompt_prefixed_thought_stop_tokens_and_multiturn_rollout_func(m
     )
     assert seen_tools and "function" in seen_tools[0]
     assert len(g4_out["prompt_ids"][0]) >= 2600
+
+
+def test_parse_tool_calls_qwen4_xml_format() -> None:
+    prefilled_qwen4 = (
+        "Inspect the ticket and search runbooks first.</think>\n"
+        "<tool_call>\n"
+        "<function=psa_search_tickets>\n"
+        "<parameter=query>\n"
+        "12345\n"
+        "</parameter>\n"
+        "<parameter=limit>\n"
+        "5\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n"
+        "<tool_call>\n"
+        "<function=kb_search_runbooks>\n"
+        "<parameter=query>\n"
+        "nvme smart\n"
+        "</parameter>\n"
+        "<parameter=os_filter>\n"
+        "null\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    parsed = parse_model_tool_calls(prefilled_qwen4)
+    assert parsed == [
+        ("psa_search_tickets", {"query": "12345", "limit": 5}),
+        ("kb_search_runbooks", {"query": "nvme smart", "os_filter": None}),
+    ]
+    assert isinstance(parsed[0][1]["query"], str)
+    assert isinstance(parsed[0][1]["limit"], int)
+
+    msg, call_ids = build_assistant_turn_message(prefilled_qwen4, parsed, call_id_prefix="q4")
+    assert call_ids == ["q4_0", "q4_1"]
+    assert msg["reasoning_content"] == "Inspect the ticket and search runbooks first."
+    assert "<tool_call>" not in msg["content"]
+
+    escalate_qwen4 = (
+        "<think>SMART drive failing; escalate with backup warning.</think>\n"
+        "<tool_call>\n"
+        "<function=psa_escalate_ticket>\n"
+        "<parameter=ticket_id>\n"
+        "12345\n"
+        "</parameter>\n"
+        "<parameter=escalation_queue>\n"
+        "Hardware-RMA\n"
+        "</parameter>\n"
+        "<parameter=handoff_summary>\n"
+        "NVMe SMART errors detected.\n"
+        "Media wearout at 98%.\n"
+        "</parameter>\n"
+        "<parameter=advise_data_backup>\n"
+        "true\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    esc_parsed = parse_model_tool_calls(escalate_qwen4)
+    assert esc_parsed == [
+        (
+            "psa_escalate_ticket",
+            {
+                "ticket_id": "12345",
+                "escalation_queue": "Hardware-RMA",
+                "handoff_summary": "NVMe SMART errors detected.\nMedia wearout at 98%.",
+                "advise_data_backup": True,
+            },
+        )
+    ]
+    assert isinstance(esc_parsed[0][1]["ticket_id"], str)
+    assert esc_parsed[0][1]["advise_data_backup"] is True
+
+
+def test_evaluate_policy_llm_concurrent_and_xml_fallback(monkeypatch: Any) -> None:
+    from openmsp.runtime.agent_loop import OpenAICompatibleLLMClient
+
+    seen_turn1_assistant_msgs: list[dict[str, Any]] = []
+    seen_turn2_assistant_msgs: list[dict[str, Any]] = []
+
+    def fake_chat_step(
+        self: OpenAICompatibleLLMClient,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.0,
+    ) -> dict[str, Any]:
+        assert self.max_tokens == 1024
+        assert self.reasoning_effort == "low"
+        assert temperature == 0.2
+        assistant_turns = [m for m in messages if m.get("role") == "assistant"]
+        if len(assistant_turns) == 0:
+            return {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "Start by reading the ticket.",
+                "refusal": None,
+                "tool_calls": [
+                    {
+                        "id": "call_bad_json",
+                        "type": "function",
+                        "function": {
+                            "name": "psa_get_ticket",
+                            "arguments": "{malformed json",
+                        },
+                    }
+                ],
+            }
+        if len(assistant_turns) == 1:
+            seen_turn1_assistant_msgs.append(assistant_turns[0])
+            user_prompt = messages[1]["content"]
+            tid = user_prompt.split("`")[1]
+            return {
+                "role": "assistant",
+                "content": (
+                    "<think>Retry with Qwen4 XML tool call.</think>\n"
+                    "<tool_call>\n"
+                    "<function=psa_get_ticket>\n"
+                    "<parameter=ticket_id>\n"
+                    f"{tid}\n"
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+            }
+        seen_turn2_assistant_msgs.append(assistant_turns[1])
+        return {"role": "assistant", "content": "Finished check."}
+
+    monkeypatch.setattr(OpenAICompatibleLLMClient, "chat_step", fake_chat_step)
+
+    summary = evaluate_policy_on_msp_bench(
+        "llm",
+        trials=2,
+        limit=4,
+        base_url="http://127.0.0.1:8000/v1",
+        model_name="Qwen/Qwen4-35B-A3B-FP8",
+        max_turns=12,
+        max_new_tokens=1024,
+        temperature=0.2,
+        concurrency=4,
+        reasoning_effort="low",
+    )
+    assert summary.scenarios_evaluated == 4
+    assert summary.trials_per_scenario == 2
+    assert summary.mean_turns == 2.0
+    assert len(seen_turn1_assistant_msgs) == 8
+    assert len(seen_turn2_assistant_msgs) == 8
+    for msg in seen_turn1_assistant_msgs:
+        assert "refusal" not in msg
+        assert msg["reasoning_content"] == "Start by reading the ticket."
+        assert isinstance(msg["tool_calls"][0]["function"]["arguments"], str)
+    for msg in seen_turn2_assistant_msgs:
+        assert msg["reasoning_content"] == "Retry with Qwen4 XML tool call."
+        assert isinstance(msg["tool_calls"][0]["function"]["arguments"], str)
+        assert "<tool_call>" not in msg["content"]
+
+
+def test_evaluate_policy_llm_checkpoint_resume(monkeypatch: Any, tmp_path: Path) -> None:
+    from openmsp.runtime.agent_loop import OpenAICompatibleLLMClient
+
+    def simple_chat_step(
+        self: OpenAICompatibleLLMClient,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.0,
+    ) -> dict[str, Any]:
+        del self, messages, temperature
+        return {"role": "assistant", "content": "No tool needed."}
+
+    ckpt = tmp_path / "episodes_checkpoint.jsonl"
+    monkeypatch.setattr(OpenAICompatibleLLMClient, "chat_step", simple_chat_step)
+    first = evaluate_policy_on_msp_bench(
+        "llm",
+        trials=2,
+        limit=3,
+        base_url="http://127.0.0.1:8000/v1",
+        model_name="Qwen/Qwen4-35B-A3B-FP8",
+        concurrency=3,
+        checkpoint_jsonl=ckpt,
+    )
+    assert ckpt.exists()
+    assert len(ckpt.read_text(encoding="utf-8").splitlines()) == 6
+
+    def fail_if_called(
+        self: OpenAICompatibleLLMClient,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.0,
+    ) -> dict[str, Any]:
+        del self, messages, temperature
+        raise AssertionError("chat_step should not be called when all episodes are checkpointed")
+
+    monkeypatch.setattr(OpenAICompatibleLLMClient, "chat_step", fail_if_called)
+    resumed = evaluate_policy_on_msp_bench(
+        "llm",
+        trials=2,
+        limit=3,
+        base_url="http://127.0.0.1:8000/v1",
+        model_name="Qwen/Qwen4-35B-A3B-FP8",
+        concurrency=3,
+        checkpoint_jsonl=ckpt,
+    )
+    assert resumed == first
+
+
+def test_merge_qwen4_lora_into_fp8(monkeypatch: Any, tmp_path: Path) -> None:
+    import sys
+    import types
+
+    class _Mat:
+        def __init__(self, rows: list[list[float]], dtype: str = "bf16") -> None:
+            self.rows = [[float(v) for v in r] for r in rows]
+            self.dtype = dtype
+            self.shape = (len(self.rows), len(self.rows[0]) if self.rows else 0)
+
+        def to(self, dtype: str) -> _Mat:
+            return _Mat(self.rows, dtype=dtype)
+
+        def __matmul__(self, other: _Mat) -> _Mat:
+            out: list[list[float]] = []
+            for r in self.rows:
+                row_vals = []
+                for j in range(other.shape[1]):
+                    row_vals.append(sum(r[k] * other.rows[k][j] for k in range(len(r))))
+                out.append(row_vals)
+            return _Mat(out, dtype=self.dtype)
+
+        def __mul__(self, scalar: float) -> _Mat:
+            return _Mat([[v * scalar for v in r] for r in self.rows], dtype=self.dtype)
+
+        def __add__(self, other: _Mat) -> _Mat:
+            return _Mat(
+                [
+                    [a + b for a, b in zip(r1, r2, strict=True)]
+                    for r1, r2 in zip(self.rows, other.rows, strict=True)
+                ],
+                dtype=self.dtype,
+            )
+
+    fake_torch = types.SimpleNamespace(bfloat16="bf16", float16="fp16", float32="fp32")
+
+    def _serialize_shard(tensors: dict[str, _Mat], metadata: dict[str, str] | None = None) -> str:
+        return json.dumps(
+            {
+                "metadata": metadata or {},
+                "tensors": {k: {"dtype": v.dtype, "rows": v.rows} for k, v in tensors.items()},
+            }
+        )
+
+    class _FakeSafeOpen:
+        def __init__(self, path: str, framework: str = "pt", device: str = "cpu") -> None:
+            del framework, device
+            self._payload = json.loads(Path(path).read_text(encoding="utf-8"))
+
+        def __enter__(self) -> _FakeSafeOpen:
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+        def keys(self) -> list[str]:
+            return list(self._payload["tensors"].keys())
+
+        def metadata(self) -> dict[str, str]:
+            return dict(self._payload.get("metadata") or {})
+
+        def get_tensor(self, key: str) -> _Mat:
+            entry = self._payload["tensors"][key]
+            return _Mat(entry["rows"], dtype=entry["dtype"])
+
+    def _fake_save_file(
+        tensors: dict[str, _Mat],
+        path: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        Path(path).write_text(_serialize_shard(tensors, metadata=metadata), encoding="utf-8")
+
+    fake_st = types.SimpleNamespace(safe_open=_FakeSafeOpen)
+    fake_st_torch = types.SimpleNamespace(save_file=_fake_save_file)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "safetensors", fake_st)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", fake_st_torch)
+
+    fp8_dir = tmp_path / "fp8_base"
+    adp_dir = tmp_path / "adapter"
+    out_dir = tmp_path / "merged_fp8"
+    fp8_dir.mkdir()
+    adp_dir.mkdir()
+
+    target_w = "model.language_model.layers.3.self_attn.q_proj.weight"
+    fp8_expert_w = "model.language_model.layers.3.mlp.experts.0.gate_proj.weight"
+    shard1 = fp8_dir / "model-00001-of-00002.safetensors"
+    shard2 = fp8_dir / "model-00002-of-00002.safetensors"
+    shard1.write_text(
+        _serialize_shard({fp8_expert_w: _Mat([[1.0, 2.0]], dtype="fp8")}),
+        encoding="utf-8",
+    )
+    shard2.write_text(
+        _serialize_shard(
+            {target_w: _Mat([[1.0, 2.0], [3.0, 4.0]], dtype="bf16")},
+            metadata={"format": "pt"},
+        ),
+        encoding="utf-8",
+    )
+    (fp8_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    (fp8_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {},
+                "weight_map": {
+                    fp8_expert_w: shard1.name,
+                    f"{fp8_expert_w}_scale_inv": shard1.name,
+                    target_w: shard2.name,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (adp_dir / "adapter_config.json").write_text(
+        json.dumps({"r": 16, "lora_alpha": 32}),
+        encoding="utf-8",
+    )
+    (adp_dir / "adapter_model.safetensors").write_text(
+        _serialize_shard(
+            {
+                "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight": _Mat(
+                    [[0.5, 1.0]], dtype="bf16"
+                ),
+                "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight": _Mat(
+                    [[2.0], [4.0]], dtype="bf16"
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = merge_qwen4_lora_into_fp8(fp8_dir, adp_dir, out_dir)
+    assert result["merged_tensors"] == 1
+    assert result["touched_shards"] == [shard2.name]
+    assert result["hardlinked_shards"] + result["copied_shards"] == 1
+    assert (out_dir / "config.json").exists()
+    assert (out_dir / shard1.name).stat().st_ino == shard1.stat().st_ino
+    assert (out_dir / shard2.name).stat().st_ino != shard2.stat().st_ino
+
+    merged_payload = json.loads((out_dir / shard2.name).read_text(encoding="utf-8"))
+    # scale = 32 / 16 = 2.0; B @ A = [[1.0, 2.0], [2.0, 4.0]]; delta = [[2.0, 4.0], [4.0, 8.0]]
+    assert merged_payload["tensors"][target_w]["dtype"] == "bf16"
+    assert merged_payload["tensors"][target_w]["rows"] == [[3.0, 6.0], [7.0, 12.0]]
+    # Ensure source shard2 was NOT mutated
+    orig_payload = json.loads(shard2.read_text(encoding="utf-8"))
+    assert orig_payload["tensors"][target_w]["rows"] == [[1.0, 2.0], [3.0, 4.0]]
+
+    # Symlink-resolution regression check (HF Linux cache stores snapshot shards as relative symlinks)
+    blob_dir = tmp_path / "hf_blobs"
+    snap_dir = tmp_path / "hf_snap"
+    blob_dir.mkdir()
+    snap_dir.mkdir()
+    blob_s1 = blob_dir / "blob_s1"
+    blob_s1.write_text(shard1.read_text(encoding="utf-8"), encoding="utf-8")
+    try:
+        (snap_dir / shard1.name).symlink_to(Path("..") / "hf_blobs" / "blob_s1")
+        has_symlink = True
+    except OSError:
+        has_symlink = False
+    if has_symlink:
+        (snap_dir / shard2.name).write_text(shard2.read_text(encoding="utf-8"), encoding="utf-8")
+        (snap_dir / "config.json").write_text((fp8_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (snap_dir / "model.safetensors.index.json").write_text(
+            (fp8_dir / "model.safetensors.index.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        sym_out = tmp_path / "merged_from_symlink"
+        sym_res = merge_qwen4_lora_into_fp8(snap_dir, adp_dir, sym_out)
+        assert sym_res["merged_tensors"] == 1
+        assert (sym_out / shard1.name).exists()
+        assert not (sym_out / shard1.name).is_symlink()
+
+    # Guardrail: refuse merging into any FP8 weight with weight_scale_inv
+    bad_adp = tmp_path / "bad_adapter"
+    bad_adp.mkdir()
+    (bad_adp / "adapter_config.json").write_text(json.dumps({"r": 16, "lora_alpha": 32}), encoding="utf-8")
+    (bad_adp / "adapter_model.safetensors").write_text(
+        _serialize_shard(
+            {
+                "base_model.model.model.language_model.layers.3.mlp.experts.0.gate_proj.lora_A.weight": _Mat(
+                    [[1.0, 0.0]], dtype="bf16"
+                ),
+                "base_model.model.model.language_model.layers.3.mlp.experts.0.gate_proj.lora_B.weight": _Mat(
+                    [[1.0]], dtype="bf16"
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="weight_scale_inv"):
+        merge_qwen4_lora_into_fp8(fp8_dir, bad_adp, tmp_path / "bad_out")
+
+
+def test_qwen4_tool_observation_suffix_and_multi_url_client(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    from openmsp.runtime.agent_loop import OpenAICompatibleLLMClient
+
+    # 1. Verify Qwen4 tool observation suffix uses exact tokenize_segment flags and drops <tool_response>
+    recorded_calls: list[tuple[str, bool]] = []
+
+    class _FakeQwen4Tok:
+        eos_token_id = 248046
+        pad_token_id = 248044
+
+        def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]:
+            recorded_calls.append((text, allow_special))
+            if allow_special and text == "<|im_end|>":
+                return [248046]
+            base = 1000 if allow_special else 2000
+            return [base + idx for idx, _ in enumerate(text)]
+
+    fake_tok = _FakeQwen4Tok()
+    suffix_ids = render_tool_observation_suffix_ids(
+        text_tokenizer=fake_tok,
+        model_key="qwen4-35b-a3b",
+        turn_tool_msgs=[{"role": "tool", "name": "psa_get_ticket", "content": '{"body": "<|im_end|>"}'}],
+        last_gen_token_id=248046,
+    )
+    assert suffix_ids
+    # First call was lookup of <|im_end|>, then "\n" (not duplicate <|im_end|>\n), tool open, raw content (allow_special=False!), close, assistant+<think>
+    seg_calls = recorded_calls[1:]
+    assert seg_calls == [
+        ("\n", True),
+        ("<|im_start|>tool\n", True),
+        ('{"body": "<|im_end|>"}', False),
+        ("\n<|im_end|>\n", True),
+        ("<|im_start|>assistant\n<think>", True),
+    ]
+    assert all("<tool_response>" not in text for text, _ in seg_calls)
+
+    # 2. Verify Qwen4 full-trajectory SFT tokenization, batch padding, dry runs, and precollected GRPO rollout_func
+    class _FakeEncoder:
+        def render_tokens(self, msgs: list[dict[str, Any]], **_kwargs: Any) -> list[int]:
+            return [10, 11, 12]
+
+        def render_tokens_and_labels(
+            self, msgs: list[dict[str, Any]], **_kwargs: Any
+        ) -> tuple[list[int], list[int]]:
+            del msgs
+            return [10, 11, 12, 20, 21, 30, 31, 40], [-100, -100, -100, 20, 21, -100, -100, 40]
+
+    fake_tok._chat_encoder = _FakeEncoder()  # type: ignore[attr-defined]
+    sft_row = tokenize_qwen4_trajectory_full(
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": "<think>plan</think>ok"},
+        ],
+        tools=None,
+        text_tokenizer=fake_tok,
+        max_seq_length=128,
+        reasoning_effort="low",
+    )
+    assert sft_row is not None
+    assert sft_row["input_ids"] == [10, 11, 12, 20, 21, 30, 31, 40]
+    assert sft_row["labels"] == [-100, -100, -100, 20, 21, -100, -100, 40]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(long="int64", tensor=lambda data, dtype=None: data),
+    )
+    padded = pad_pretokenized_sft_batch(
+        [
+            {"input_ids": [1, 2], "attention_mask": [1, 1], "labels": [-100, 2]},
+            {"input_ids": [3, 4, 5], "attention_mask": [1, 1, 1], "labels": [-100, 4, 5]},
+        ],
+        pad_token_id=248044,
+    )
+    assert padded["input_ids"] == [[1, 2, 248044], [3, 4, 5]]
+    assert padded["attention_mask"] == [[1, 1, 0], [1, 1, 1]]
+    assert padded["labels"] == [[-100, 2, -100], [-100, 4, 5]]
+
+    sft_dry = run_sft_training(
+        model_key="qwen4-35b-a3b",
+        output_dir=tmp_path / "q4_sft",
+        vram_gb=80.0,
+        dry_run=True,
+    )
+    assert sft_dry["loader_backend"] == "auto_peft"
+    assert sft_dry["load_in_4bit"] is False
+    assert sft_dry["lora_r"] == 16
+    assert sft_dry["lora_alpha"] == 32
+    assert sft_dry["max_steps"] == 300
+
+    grpo_dry = run_grpo_training(
+        model_key="qwen4-35b-a3b",
+        output_dir=tmp_path / "q4_grpo",
+        vram_gb=80.0,
+        dry_run=True,
+    )
+    assert grpo_dry["loader_backend"] == "auto_peft"
+    assert grpo_dry["load_in_4bit"] is False
+    assert grpo_dry["num_generations"] == 4
+    assert grpo_dry["beta"] == 0.02
+    assert grpo_dry["learning_rate"] == 2e-6
+
+    pre_jsonl = tmp_path / "rollouts.jsonl"
+    pre_rows = [
+        {
+            "scenario_id": "sc_1",
+            "ticket_id": "MSP-9001",
+            "trial_idx": idx,
+            "reward": rew,
+            "prompt": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Handle inbound MSP ticket `MSP-9001` for tenant `Acme`."},
+            ],
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Handle inbound MSP ticket `MSP-9001` for tenant `Acme`."},
+                {"role": "assistant", "reasoning_content": "ok", "content": "done"},
+            ],
+        }
+        for idx, rew in enumerate([1.0, -1.0])
+    ]
+    pre_jsonl.write_text("\n".join(json.dumps(r) for r in pre_rows) + "\n", encoding="utf-8")
+    rollout_fn = build_msp_multiturn_rollout_func(
+        scenario_pool={},
+        model_key="qwen4-35b-a3b",
+        text_tokenizer=fake_tok,
+        precollected_rollouts_path=pre_jsonl,
+    )
+    out = rollout_fn([pre_rows[0]["prompt"], pre_rows[0]["prompt"]], trainer=None)
+    assert out["episode_reward"] == [1.0, -1.0]
+    assert out["prompt_ids"] == [[10, 11, 12], [10, 11, 12]]
+    assert out["completion_ids"] == [[20, 21, 30, 31, 40], [20, 21, 30, 31, 40]]
+    assert out["env_mask"] == [[1, 1, 0, 0, 1], [1, 1, 0, 0, 1]]
+
+    # 3. Verify OpenAICompatibleLLMClient round-robin multi-URL balancing and close()
+    client = OpenAICompatibleLLMClient(
+        base_url="http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1",
+        model="OpenMSP-qwen4-35b-a3b-SFT",
+    )
+    try:
+        assert client.base_urls == ["http://127.0.0.1:8000/v1", "http://127.0.0.1:8001/v1"]
+        assert len(client.clients) == 2
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            status_code = 200
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        for c in client.clients:
+            url_str = str(c.base_url).rstrip("/")
+
+            def _make_post(u: str) -> Any:
+                def _post(_path: str, json: dict[str, Any]) -> _FakeResp:
+                    del json
+                    seen_urls.append(u)
+                    return _FakeResp()
+
+                return _post
+
+            monkeypatch.setattr(c, "post", _make_post(url_str))
+
+        for _ in range(4):
+            client.chat_step([{"role": "user", "content": "hi"}])
+        assert seen_urls == [
+            "http://127.0.0.1:8000/v1",
+            "http://127.0.0.1:8001/v1",
+            "http://127.0.0.1:8000/v1",
+            "http://127.0.0.1:8001/v1",
+        ]
+    finally:
+        client.close()
+
+
+

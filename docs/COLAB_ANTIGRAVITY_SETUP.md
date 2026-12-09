@@ -9,13 +9,13 @@ This runbook connects your local Antigravity environment to your **Google AI Ult
 You can use either (or both) official integrations:
 
 ### Option A: Official Google Colab MCP Server (`googlecolab/colab-mcp`)
-`colab-mcp` is configured in your global Antigravity MCP config (`C:/Users/haithem/.gemini/config/mcp_config.json`):
+`colab-mcp` can be configured in your Antigravity MCP config (`~/.gemini/config/mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
     "colab-mcp": {
-      "command": "C:/Users/haithem/AppData/Local/hermes/bin/uvx.exe",
+      "command": "uvx",
       "args": [
         "git+https://github.com/googlecolab/colab-mcp"
       ]
@@ -27,7 +27,7 @@ You can use either (or both) official integrations:
 Reload MCP servers in Antigravity via **Additional Options (...) > MCP Servers** so `colab-mcp` tools appear in your agent toolset.
 
 ### Option B: Official Google Colab Extension (`Google.colab`) in Antigravity IDE
-1. Open `C:/Users/haithem/projects/openMSP` as your active workspace in Antigravity IDE.
+1. Open your local `openMSP` repository folder (e.g., `/path/to/openMSP`) as your active workspace in Antigravity IDE.
 2. Install the **Google Colab** (`Google.colab`) extension from Open VSX / VS Marketplace.
 3. Open `notebooks/colab_runner.ipynb`, click **Select Kernel → Colab**, sign in with your **Google AI Ultra** account, and select **RTX PRO 6000 (96 GB)** (best CU/VRAM ratio at ~9.5 CU/hr) or **A100 (80 GB)**.
 

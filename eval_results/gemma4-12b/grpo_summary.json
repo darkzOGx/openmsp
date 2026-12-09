@@ -1,0 +1,20 @@
+{
+  "stage": "grpo",
+  "model_key": "gemma4-12b",
+  "hf_model_id": "google/gemma-4-12B-it",
+  "sft_adapter_path": "/home/ubuntu/checkpoints/sft_gemma4-12b/final_sft_adapter",
+  "hardware_profile": "ampere_hopper_80gb_a100_h100",
+  "load_in_4bit": true,
+  "num_generations": 2,
+  "max_steps": 120,
+  "vllm_gpu_memory_utilization": 0.4,
+  "max_hours": 48.0,
+  "resume_checkpoint": null,
+  "global_step": 120,
+  "use_vllm": false,
+  "handoff_ready": false,
+  "status": "COMPLETED",
+  "final_adapter_dir": "/home/ubuntu/checkpoints/grpo_gemma4-12b/final_grpo_adapter",
+  "merged_dir": "/home/ubuntu/checkpoints/grpo_gemma4-12b/OpenMSP-gemma4-12b-RLVR-merged",
+  "gguf_dir": "/home/ubuntu/checkpoints/grpo_gemma4-12b/OpenMSP-gemma4-12b-RLVR-gguf"
+}

@@ -1,0 +1,20 @@
+[RLVR-Collect] Completed 50/400 rollouts (pass@1 so far: 100.00%)
+[RLVR-Collect] Completed 100/400 rollouts (pass@1 so far: 100.00%)
+[RLVR-Collect] Completed 150/400 rollouts (pass@1 so far: 100.00%)
+[RLVR-Collect] Completed 200/400 rollouts (pass@1 so far: 100.00%)
+[RLVR-Collect] Completed 250/400 rollouts (pass@1 so far: 99.60%)
+[RLVR-Collect] Completed 300/400 rollouts (pass@1 so far: 99.33%)
+[RLVR-Collect] Completed 350/400 rollouts (pass@1 so far: 99.43%)
+[RLVR-Collect] Completed 400/400 rollouts (pass@1 so far: 99.50%)
+{
+  "scenarios_collected": 100,
+  "num_generations": 4,
+  "rollouts_total": 400,
+  "informative_groups": 23,
+  "kept_groups": 25,
+  "kept_rollouts": 100,
+  "pass_at_1_pct": 99.5,
+  "safety_violation_rate_pct": 0.5,
+  "mean_reward": 0.9699,
+  "output_jsonl": "/home/ubuntu/runs/rlvr_round1_rollouts.jsonl"
+}

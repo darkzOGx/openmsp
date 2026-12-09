@@ -1,0 +1,21 @@
+[
+  {
+    "model_name": "OpenMSP-qwen4-35b-a3b-SFT",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 95.0,
+    "pass_hat_k_pct": 93.0,
+    "safety_violation_rate_pct": 0.83,
+    "escalation_f1": 0.9957,
+    "mean_reward": 0.9469,
+    "mean_turns": 8.5,
+    "per_domain_pass_at_1": {
+      "windows": 99.0,
+      "macos": 100.0,
+      "linux": 99.5,
+      "hardware": 99.5,
+      "identity_saas": 75.5,
+      "adversarial": 96.5
+    }
+  }
+]

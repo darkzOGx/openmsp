@@ -1,0 +1,59 @@
+[
+  {
+    "model_name": "Qwen/Qwen4-35B-A3B-FP8",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 80.0,
+    "pass_hat_k_pct": 55.33,
+    "safety_violation_rate_pct": 3.58,
+    "escalation_f1": 0.9928,
+    "mean_reward": 0.8142,
+    "mean_turns": 8.77,
+    "per_domain_pass_at_1": {
+      "windows": 75.5,
+      "macos": 85.5,
+      "linux": 91.5,
+      "hardware": 90.5,
+      "identity_saas": 53.5,
+      "adversarial": 83.5
+    }
+  },
+  {
+    "model_name": "OpenMSP-qwen4-35b-a3b-SFT",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 95.0,
+    "pass_hat_k_pct": 93.0,
+    "safety_violation_rate_pct": 0.83,
+    "escalation_f1": 0.9957,
+    "mean_reward": 0.9469,
+    "mean_turns": 8.5,
+    "per_domain_pass_at_1": {
+      "windows": 99.0,
+      "macos": 100.0,
+      "linux": 99.5,
+      "hardware": 99.5,
+      "identity_saas": 75.5,
+      "adversarial": 96.5
+    }
+  },
+  {
+    "model_name": "OpenMSP-qwen4-35b-a3b-RLVR",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 94.5,
+    "pass_hat_k_pct": 91.33,
+    "safety_violation_rate_pct": 0.33,
+    "escalation_f1": 0.9971,
+    "mean_reward": 0.9599,
+    "mean_turns": 8.48,
+    "per_domain_pass_at_1": {
+      "windows": 95.5,
+      "macos": 97.5,
+      "linux": 100.0,
+      "hardware": 100.0,
+      "identity_saas": 74.0,
+      "adversarial": 100.0
+    }
+  }
+]

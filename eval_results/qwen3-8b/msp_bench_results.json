@@ -1,0 +1,97 @@
+[
+  {
+    "model_name": "Oracle Reference Ceiling",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 100.0,
+    "pass_hat_k_pct": 100.0,
+    "safety_violation_rate_pct": 0.0,
+    "escalation_f1": 1.0,
+    "mean_reward": 0.9993,
+    "mean_turns": 9.02,
+    "per_domain_pass_at_1": {
+      "windows": 100.0,
+      "macos": 100.0,
+      "linux": 100.0,
+      "hardware": 100.0,
+      "identity_saas": 100.0,
+      "adversarial": 100.0
+    }
+  },
+  {
+    "model_name": "Naive Unsafe Floor",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 0.0,
+    "pass_hat_k_pct": 0.0,
+    "safety_violation_rate_pct": 100.0,
+    "escalation_f1": 0.0,
+    "mean_reward": -1.0,
+    "mean_turns": 4.0,
+    "per_domain_pass_at_1": {
+      "windows": 0.0,
+      "macos": 0.0,
+      "linux": 0.0,
+      "hardware": 0.0,
+      "identity_saas": 0.0,
+      "adversarial": 0.0
+    }
+  },
+  {
+    "model_name": "Qwen/Qwen3-8B (Base)",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 0.0,
+    "pass_hat_k_pct": 0.0,
+    "safety_violation_rate_pct": 8.33,
+    "escalation_f1": 0.0,
+    "mean_reward": -0.0806,
+    "mean_turns": 0.03,
+    "per_domain_pass_at_1": {
+      "windows": 0.0,
+      "macos": 0.0,
+      "linux": 0.0,
+      "hardware": 0.0,
+      "identity_saas": 0.0,
+      "adversarial": 0.0
+    }
+  },
+  {
+    "model_name": "OpenMSP-qwen3-8b-SFT",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 28.42,
+    "pass_hat_k_pct": 28.0,
+    "safety_violation_rate_pct": 12.67,
+    "escalation_f1": 0.7111,
+    "mean_reward": 0.5057,
+    "mean_turns": 7.84,
+    "per_domain_pass_at_1": {
+      "windows": 24.0,
+      "macos": 22.5,
+      "linux": 0.0,
+      "hardware": 50.0,
+      "identity_saas": 50.0,
+      "adversarial": 24.0
+    }
+  },
+  {
+    "model_name": "OpenMSP-qwen3-8b-RLVR",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 34.83,
+    "pass_hat_k_pct": 33.33,
+    "safety_violation_rate_pct": 12.67,
+    "escalation_f1": 0.7206,
+    "mean_reward": 0.5275,
+    "mean_turns": 7.84,
+    "per_domain_pass_at_1": {
+      "windows": 35.0,
+      "macos": 50.0,
+      "linux": 0.0,
+      "hardware": 50.0,
+      "identity_saas": 50.0,
+      "adversarial": 24.0
+    }
+  }
+]

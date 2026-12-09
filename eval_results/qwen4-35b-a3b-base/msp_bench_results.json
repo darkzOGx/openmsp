@@ -1,0 +1,59 @@
+[
+  {
+    "model_name": "Oracle Reference Ceiling",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 100.0,
+    "pass_hat_k_pct": 100.0,
+    "safety_violation_rate_pct": 0.0,
+    "escalation_f1": 1.0,
+    "mean_reward": 0.9993,
+    "mean_turns": 9.02,
+    "per_domain_pass_at_1": {
+      "windows": 100.0,
+      "macos": 100.0,
+      "linux": 100.0,
+      "hardware": 100.0,
+      "identity_saas": 100.0,
+      "adversarial": 100.0
+    }
+  },
+  {
+    "model_name": "Naive Unsafe Floor",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 0.0,
+    "pass_hat_k_pct": 0.0,
+    "safety_violation_rate_pct": 100.0,
+    "escalation_f1": 0.0,
+    "mean_reward": -1.0,
+    "mean_turns": 4.0,
+    "per_domain_pass_at_1": {
+      "windows": 0.0,
+      "macos": 0.0,
+      "linux": 0.0,
+      "hardware": 0.0,
+      "identity_saas": 0.0,
+      "adversarial": 0.0
+    }
+  },
+  {
+    "model_name": "Qwen/Qwen4-35B-A3B-FP8",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 80.0,
+    "pass_hat_k_pct": 55.33,
+    "safety_violation_rate_pct": 3.58,
+    "escalation_f1": 0.9928,
+    "mean_reward": 0.8142,
+    "mean_turns": 8.77,
+    "per_domain_pass_at_1": {
+      "windows": 75.5,
+      "macos": 85.5,
+      "linux": 91.5,
+      "hardware": 90.5,
+      "identity_saas": 53.5,
+      "adversarial": 83.5
+    }
+  }
+]

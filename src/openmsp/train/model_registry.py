@@ -5,6 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+QWEN4_LORA_TARGET_REGEX = (
+    r"^model\.language_model\.layers\.\d+\."
+    r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+    r"|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)"
+    r"|mlp\.shared_expert\.(gate_proj|up_proj|down_proj))$"
+)
+
 
 @dataclass(frozen=True)
 class ModelSpec:
@@ -23,6 +30,15 @@ class ModelSpec:
     sft_max_grad_norm: float = 1.0
     default_sft_max_steps: int = -1
     default_grpo_max_steps: int = 200
+    loader_backend: Literal["unsloth", "auto_peft"] = "unsloth"
+    trust_remote_code: bool = False
+    reasoning_effort: str | None = None
+    fp8_eval_model_id: str | None = None
+    lora_r_override: int | None = None
+    lora_alpha_override: int | None = None
+    grpo_learning_rate: float = 5e-6
+    grpo_beta: float = 0.0
+    grpo_per_turn_max_new_tokens: int = 256
 
 
 @dataclass(frozen=True)
@@ -86,6 +102,32 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         sft_max_grad_norm=0.5,
         default_sft_max_steps=1000,
         default_grpo_max_steps=120,
+    ),
+    "qwen4-35b-a3b": ModelSpec(
+        key="qwen4-35b-a3b",
+        hf_model_id="Qwen/Qwen4-35B-A3B",
+        license="Apache-2.0",
+        unsloth_loader="FastLanguageModel",
+        vllm_tool_parser="qwen4",
+        tool_schema_style="openai",
+        max_seq_length=8192,
+        target_modules=(QWEN4_LORA_TARGET_REGEX,),
+        finetune_vision_layers_v1=False,
+        finetune_language_layers=True,
+        supports_v1_1_screenshots=True,
+        sft_learning_rate=2e-5,
+        sft_max_grad_norm=0.5,
+        default_sft_max_steps=300,
+        default_grpo_max_steps=60,
+        loader_backend="auto_peft",
+        trust_remote_code=True,
+        reasoning_effort="low",
+        fp8_eval_model_id="Qwen/Qwen4-35B-A3B-FP8",
+        lora_r_override=16,
+        lora_alpha_override=32,
+        grpo_learning_rate=2e-6,
+        grpo_beta=0.02,
+        grpo_per_turn_max_new_tokens=512,
     ),
 }
 

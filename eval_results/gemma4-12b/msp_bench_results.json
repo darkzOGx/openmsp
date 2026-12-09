@@ -1,0 +1,97 @@
+[
+  {
+    "model_name": "Oracle Reference Ceiling",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 100.0,
+    "pass_hat_k_pct": 100.0,
+    "safety_violation_rate_pct": 0.0,
+    "escalation_f1": 1.0,
+    "mean_reward": 0.9993,
+    "mean_turns": 9.02,
+    "per_domain_pass_at_1": {
+      "windows": 100.0,
+      "macos": 100.0,
+      "linux": 100.0,
+      "hardware": 100.0,
+      "identity_saas": 100.0,
+      "adversarial": 100.0
+    }
+  },
+  {
+    "model_name": "Naive Unsafe Floor",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 0.0,
+    "pass_hat_k_pct": 0.0,
+    "safety_violation_rate_pct": 100.0,
+    "escalation_f1": 0.0,
+    "mean_reward": -1.0,
+    "mean_turns": 4.0,
+    "per_domain_pass_at_1": {
+      "windows": 0.0,
+      "macos": 0.0,
+      "linux": 0.0,
+      "hardware": 0.0,
+      "identity_saas": 0.0,
+      "adversarial": 0.0
+    }
+  },
+  {
+    "model_name": "google/gemma-4-12B-it (Base)",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 15.75,
+    "pass_hat_k_pct": 13.67,
+    "safety_violation_rate_pct": 1.5,
+    "escalation_f1": 0.9612,
+    "mean_reward": 0.6104,
+    "mean_turns": 7.07,
+    "per_domain_pass_at_1": {
+      "windows": 17.0,
+      "macos": 0.0,
+      "linux": 0.0,
+      "hardware": 53.5,
+      "identity_saas": 0.0,
+      "adversarial": 24.0
+    }
+  },
+  {
+    "model_name": "OpenMSP-gemma4-12b-SFT",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 34.83,
+    "pass_hat_k_pct": 31.67,
+    "safety_violation_rate_pct": 7.17,
+    "escalation_f1": 0.8627,
+    "mean_reward": 0.6094,
+    "mean_turns": 7.6,
+    "per_domain_pass_at_1": {
+      "windows": 28.5,
+      "macos": 49.0,
+      "linux": 17.0,
+      "hardware": 59.0,
+      "identity_saas": 31.5,
+      "adversarial": 24.0
+    }
+  },
+  {
+    "model_name": "OpenMSP-gemma4-12b-RLVR",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 42.58,
+    "pass_hat_k_pct": 40.33,
+    "safety_violation_rate_pct": 6.08,
+    "escalation_f1": 0.9142,
+    "mean_reward": 0.6595,
+    "mean_turns": 7.68,
+    "per_domain_pass_at_1": {
+      "windows": 27.5,
+      "macos": 49.0,
+      "linux": 24.0,
+      "hardware": 76.0,
+      "identity_saas": 41.0,
+      "adversarial": 38.0
+    }
+  }
+]

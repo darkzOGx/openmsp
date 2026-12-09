@@ -1,0 +1,19 @@
+{
+  "stage": "grpo",
+  "model_key": "qwen3-8b",
+  "hf_model_id": "Qwen/Qwen3-8B",
+  "sft_adapter_path": "/home/ubuntu/checkpoints/sft_qwen3-8b/final_sft_adapter",
+  "hardware_profile": "ampere_hopper_80gb_a100_h100",
+  "num_generations": 4,
+  "max_steps": 200,
+  "vllm_gpu_memory_utilization": 0.4,
+  "max_hours": 48.0,
+  "resume_checkpoint": null,
+  "global_step": 200,
+  "use_vllm": false,
+  "handoff_ready": false,
+  "status": "COMPLETED",
+  "final_adapter_dir": "/home/ubuntu/checkpoints/grpo_qwen3-8b/final_grpo_adapter",
+  "merged_dir": "/home/ubuntu/checkpoints/grpo_qwen3-8b/OpenMSP-qwen3-8b-RLVR-merged",
+  "gguf_dir": "/home/ubuntu/checkpoints/grpo_qwen3-8b/OpenMSP-qwen3-8b-RLVR-gguf"
+}

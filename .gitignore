@@ -6,8 +6,21 @@ __pycache__/
 .env
 checkpoints/
 data/artifacts/
-eval_results/
+scratch/
 dist/
 *.egg-info/
 .ipynb_checkpoints/
 wandb/
+
+# Track only verified lightweight MSP-Bench JSON/Markdown summaries; ignore large/transient run artifacts
+eval_results/*
+!eval_results/*/
+eval_results/*/*
+!eval_results/*/msp_bench_results.json
+!eval_results/*/msp_bench_leaderboard.md
+!eval_results/*/sft_summary.json
+!eval_results/*/grpo_summary.json
+!eval_results/*/grpo_r1_summary.json
+!eval_results/*/grpo_r2_summary.json
+!eval_results/*/rlvr_round1_collect_summary.json
+!eval_results/*/rlvr_round2_collect_summary.json

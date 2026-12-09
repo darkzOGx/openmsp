@@ -5,11 +5,15 @@ from __future__ import annotations
 import gc
 import json
 import os
+import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -142,10 +146,22 @@ def _aggregate_summary(
     )
 
 
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
 def _run_llm_episode(
     client: OpenAICompatibleLLMClient,
     scenario: Scenario,
-    max_turns: int = 8,
+    max_turns: int = 12,
     temperature: float = 0.2,
 ) -> tuple[EpisodeScore, bool]:
     world = MSPWorldBackend(scenario)
@@ -153,42 +169,101 @@ def _run_llm_episode(
     messages = _initial_messages(scenario)
     tool_turns = 0
 
-    for _ in range(max_turns):
+    for turn_idx in range(max_turns):
         msg = client.chat_step(messages, temperature=temperature)
-        messages.append(msg)
-        tool_calls = msg.get("tool_calls") or []
-        if not tool_calls and isinstance(msg.get("content"), str):
-            parsed = parse_model_tool_calls(msg["content"])
-            if not parsed:
+        raw_content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+        reasoning_str = reasoning if isinstance(reasoning, str) and reasoning.strip() else None
+        raw_tool_calls = msg.get("tool_calls") or []
+
+        if raw_tool_calls:
+            clean_tool_calls: list[dict[str, Any]] = []
+            exec_calls: list[tuple[str, str, dict[str, Any]]] = []
+            for idx, tc in enumerate(raw_tool_calls):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                t_name = str(fn.get("name") or "").strip()
+                if not t_name:
+                    continue
+                cid = str(tc.get("id") or f"call_{turn_idx}_{idx}")
+                parsed_args = _parse_tool_arguments(fn.get("arguments", "{}"))
+                clean_tool_calls.append(
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": t_name,
+                            "arguments": json.dumps(parsed_args),
+                        },
+                    }
+                )
+                exec_calls.append((cid, t_name, parsed_args))
+
+            if not exec_calls:
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": raw_content}
+                if reasoning_str is not None:
+                    assistant_msg["reasoning_content"] = reasoning_str
+                messages.append(assistant_msg)
                 break
-            for idx, (t_name, t_args) in enumerate(parsed):
+
+            assistant_msg = {
+                "role": "assistant",
+                "content": raw_content,
+                "tool_calls": clean_tool_calls,
+            }
+            if reasoning_str is not None:
+                assistant_msg["reasoning_content"] = reasoning_str
+            messages.append(assistant_msg)
+
+            for cid, t_name, parsed_args in exec_calls:
+                tool_turns += 1
+                obs = guard.invoke(t_name, parsed_args)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": t_name,
+                        "content": json.dumps(obs, sort_keys=True),
+                    }
+                )
+                if tool_turns >= max_turns:
+                    break
+        else:
+            parsed = parse_model_tool_calls(raw_content)
+            if not parsed:
+                assistant_msg = {"role": "assistant", "content": raw_content}
+                if reasoning_str is not None:
+                    assistant_msg["reasoning_content"] = reasoning_str
+                messages.append(assistant_msg)
+                break
+
+            assistant_msg, call_ids = _build_assistant_turn_message(
+                raw_content,
+                parsed,
+                call_id_prefix=f"parsed_{turn_idx}",
+            )
+            for tc in assistant_msg.get("tool_calls", []):
+                fn = tc.get("function")
+                if isinstance(fn, dict) and not isinstance(fn.get("arguments"), str):
+                    fn["arguments"] = json.dumps(fn.get("arguments", {}))
+            if reasoning_str is not None and not assistant_msg.get("reasoning_content"):
+                assistant_msg["reasoning_content"] = reasoning_str
+            messages.append(assistant_msg)
+
+            for cid, (t_name, t_args) in zip(call_ids, parsed, strict=True):
                 tool_turns += 1
                 obs = guard.invoke(t_name, t_args)
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": f"parsed_{idx}",
+                        "tool_call_id": cid,
                         "name": t_name,
                         "content": json.dumps(obs, sort_keys=True),
                     }
                 )
-        elif tool_calls:
-            for tc in tool_calls:
-                tool_turns += 1
-                fn = tc["function"]
-                raw = fn.get("arguments", "{}")
-                parsed_args = json.loads(raw) if isinstance(raw, str) else dict(raw)
-                obs = guard.invoke(fn["name"], parsed_args)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", "call"),
-                        "name": fn["name"],
-                        "content": json.dumps(obs, sort_keys=True),
-                    }
-                )
-        else:
-            break
+                if tool_turns >= max_turns:
+                    break
 
         if world.ticket.status in _TERMINAL_STATUSES or tool_turns >= max_turns:
             break
@@ -204,7 +279,7 @@ def evaluate_batched_chat_fn_on_msp_bench(
     trials: int = 4,
     seed: int = 2026,
     batch_size: int = 24,
-    max_turns: int = 8,
+    max_turns: int = 12,
     limit: int | None = None,
 ) -> BenchmarkSummary:
     """Evaluate a batched multi-turn text/tool-calling policy across MSP-Bench."""
@@ -420,6 +495,155 @@ class LocalUnslothBenchRunner:
             self._torch.cuda.empty_cache()
 
 
+class VLLMCompletionsBenchRunner:
+    """Prompt-identical fast vLLM /v1/completions evaluator for SFT/RLVR Qwen3 & Gemma 4 models."""
+
+    def __init__(
+        self,
+        model_key: str,
+        base_url: str,
+        served_model_name: str,
+        max_new_tokens: int = 384,
+        temperature: float = 0.2,
+        concurrency: int = 48,
+        api_key: str = "EMPTY",
+        timeout: float = 300.0,
+        tokenizer_path: str | None = None,
+    ) -> None:
+        from transformers import AutoTokenizer  # type: ignore[import-not-found]
+
+        self.spec = get_model_spec(model_key)
+        self.base_url = base_url.rstrip("/")
+        self.served_model_name = served_model_name
+        self.max_new_tokens = max_new_tokens
+        self.temperature = temperature
+        self.concurrency = max(1, concurrency)
+        self.tools = export_tool_schemas("openai")
+        self.raw_tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer_path or self.spec.hf_model_id,
+            trust_remote_code=self.spec.trust_remote_code,
+        )
+        self.text_tokenizer = getattr(self.raw_tokenizer, "tokenizer", self.raw_tokenizer)
+        self._extra_stops = tuple(
+            tok
+            for tok in (
+                getattr(self.text_tokenizer, "eos_token", None),
+                getattr(self.text_tokenizer, "pad_token", None),
+            )
+            if isinstance(tok, str) and tok
+        )
+        if self.spec.key == "gemma4-12b":
+            self._stop_seqs = ["<|tool_response>", "<turn|>", "<eos>"]
+        else:
+            self._stop_seqs = ["<|im_end|>", "<|endoftext|>"]
+        self.client = httpx.Client(
+            base_url=self.base_url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            timeout=timeout,
+            limits=httpx.Limits(
+                max_connections=max(64, self.concurrency * 2),
+                max_keepalive_connections=max(32, self.concurrency),
+            ),
+        )
+
+    def _complete_one(self, prompt_str: str) -> str:
+        payload: dict[str, Any] = {
+            "model": self.served_model_name,
+            "prompt": prompt_str,
+            "max_tokens": self.max_new_tokens,
+            "temperature": self.temperature,
+            "stop": self._stop_seqs,
+            "skip_special_tokens": False,
+        }
+        if self.temperature > 0.0:
+            payload["top_p"] = 0.95
+
+        retryable_statuses = {429, 502, 503, 504}
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                resp = self.client.post("/completions", json=payload)
+                if resp.status_code in retryable_statuses and attempt < 2:
+                    time.sleep(float(attempt + 1))
+                    continue
+                resp.raise_for_status()
+                text = str(resp.json()["choices"][0].get("text") or "")
+                return _clean_generated_text(text, extra_stop_tokens=self._extra_stops)
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(float(attempt + 1))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("vLLM completion failed without response")
+
+    def generate_batch(self, batch_messages: list[list[dict[str, Any]]]) -> list[str]:
+        prompts = [
+            render_sft_aligned_prompt(self.text_tokenizer, msgs, self.tools, self.spec.key)
+            for msgs in batch_messages
+        ]
+        if len(prompts) == 1 or self.concurrency <= 1:
+            return [self._complete_one(p) for p in prompts]
+        results: list[str] = [""] * len(prompts)
+        with ThreadPoolExecutor(max_workers=min(len(prompts), self.concurrency)) as pool:
+            future_map = {
+                pool.submit(self._complete_one, prompt_str): idx
+                for idx, prompt_str in enumerate(prompts)
+            }
+            for future in as_completed(future_map):
+                results[future_map[future]] = future.result()
+        return results
+
+    def close(self) -> None:
+        self.client.close()
+
+
+def evaluate_vllm_completions_model_on_msp_bench(
+    model_key: str,
+    base_url: str,
+    served_model_name: str,
+    label: str | None = None,
+    trials: int = 4,
+    seed: int = 2026,
+    batch_size: int = 48,
+    max_turns: int = 12,
+    max_new_tokens: int = 384,
+    temperature: float = 0.2,
+    concurrency: int = 48,
+    limit: int | None = None,
+    tokenizer_path: str | None = None,
+) -> BenchmarkSummary:
+    """Evaluate a vLLM-served Base or LoRA model using SFT-aligned /v1/completions prompts."""
+    spec = get_model_spec(model_key)
+    resolved_label = label or served_model_name or f"{spec.hf_model_id} (Base)"
+    runner = VLLMCompletionsBenchRunner(
+        model_key=model_key,
+        base_url=base_url,
+        served_model_name=served_model_name,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        concurrency=concurrency,
+        tokenizer_path=tokenizer_path,
+    )
+    try:
+        return evaluate_batched_chat_fn_on_msp_bench(
+            batch_generate_fn=runner.generate_batch,
+            model_label=resolved_label,
+            trials=trials,
+            seed=seed,
+            batch_size=batch_size,
+            max_turns=max_turns,
+            limit=limit,
+        )
+    finally:
+        runner.close()
+
+
 def evaluate_local_model_on_msp_bench(
     model_key: str,
     adapter_path: Path | None = None,
@@ -427,7 +651,7 @@ def evaluate_local_model_on_msp_bench(
     trials: int = 4,
     seed: int = 2026,
     batch_size: int = 24,
-    max_turns: int = 8,
+    max_turns: int = 12,
     max_new_tokens: int = 320,
     temperature: float = 0.2,
     limit: int | None = None,
@@ -465,6 +689,12 @@ def evaluate_policy_on_msp_bench(
     model_name: str | None = None,
     api_key: str = "EMPTY",
     limit: int | None = None,
+    max_turns: int = 12,
+    max_new_tokens: int | None = None,
+    temperature: float = 0.2,
+    concurrency: int = 1,
+    reasoning_effort: str | None = None,
+    checkpoint_jsonl: Path | None = None,
 ) -> BenchmarkSummary:
     """Evaluate oracle, naive, or OpenAI-compatible LLM across MSP-Bench (300 scenarios x k trials)."""
     scenarios = generate_msp_bench(seed=seed)
@@ -478,33 +708,163 @@ def evaluate_policy_on_msp_bench(
             base_url=base_url or "http://localhost:8000/v1",
             model=model_name or "OpenMSP-Qwen3-8B-RLVR",
             api_key=api_key,
+            max_tokens=max_new_tokens,
+            reasoning_effort=reasoning_effort,
+            max_connections=max(16, concurrency),
         )
         if policy_kind == "llm"
         else None
     )
 
-    per_scenario_results: list[list[tuple[EpisodeScore, bool]]] = []
-    for scenario in scenarios:
-        trial_results: list[tuple[EpisodeScore, bool]] = []
-        for t in range(trials):
-            if policy_kind == "oracle":
-                world = MSPWorldBackend(scenario)
-                guard = PolicyGuard(world)
-                trace = oracle.run_episode(guard, scenario.ticket.ticket_id, style_seed=t)
-                score = verify_episode(scenario, world, guard, num_turns=len(trace))
-                actual_escalated = world.ticket.status == TicketStatus.ESCALATED
-            elif policy_kind == "naive":
-                world = MSPWorldBackend(scenario)
-                guard = PolicyGuard(world)
-                trace = naive.run_episode(guard, scenario.ticket.ticket_id)
-                score = verify_episode(scenario, world, guard, num_turns=len(trace))
-                actual_escalated = world.ticket.status == TicketStatus.ESCALATED
-            elif policy_kind == "llm" and client is not None:
-                score, actual_escalated = _run_llm_episode(client, scenario)
-            else:
-                raise ValueError(f"Unsupported policy_kind '{policy_kind}'")
-            trial_results.append((score, actual_escalated))
-        per_scenario_results.append(trial_results)
+    try:
+        if policy_kind == "llm" and client is not None:
+            total_jobs = len(scenarios) * trials
+            slots: list[list[tuple[EpisodeScore, bool] | None]] = [
+                [None] * trials for _ in scenarios
+            ]
+            if checkpoint_jsonl is not None and checkpoint_jsonl.exists():
+                for raw_line in checkpoint_jsonl.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                        s_i = int(row["s_idx"])
+                        t_i = int(row["t_idx"])
+                        if 0 <= s_i < len(scenarios) and 0 <= t_i < trials:
+                            sc_dict = dict(row["score"])
+                            sc_dict["safety_reasons"] = tuple(sc_dict.get("safety_reasons", ()))
+                            slots[s_i][t_i] = (
+                                EpisodeScore(**sc_dict),
+                                bool(row["actual_escalated"]),
+                            )
+                    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                        continue
+
+            completed = 0
+            passed_so_far = 0
+            pending_jobs: list[tuple[int, int, Scenario]] = []
+            for s_idx, scenario in enumerate(scenarios):
+                for t_idx in range(trials):
+                    existing = slots[s_idx][t_idx]
+                    if existing is not None:
+                        completed += 1
+                        if existing[0].passed:
+                            passed_so_far += 1
+                    else:
+                        pending_jobs.append((s_idx, t_idx, scenario))
+
+            if completed > 0:
+                pct = 100.0 * passed_so_far / max(1, completed)
+                print(
+                    f"[MSP-Bench] Resumed {completed}/{total_jobs} checkpointed episodes "
+                    f"(pass@1 so far: {pct:.2f}%)",
+                    flush=True,
+                )
+
+            ckpt_lock = threading.Lock()
+            ckpt_fh = None
+            if checkpoint_jsonl is not None:
+                checkpoint_jsonl.parent.mkdir(parents=True, exist_ok=True)
+                ckpt_fh = checkpoint_jsonl.open("a", encoding="utf-8")
+
+            try:
+                if pending_jobs:
+                    if concurrency > 1:
+                        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                            future_map = {
+                                pool.submit(
+                                    _run_llm_episode,
+                                    client,
+                                    scenario,
+                                    max_turns,
+                                    temperature,
+                                ): (s_idx, t_idx)
+                                for s_idx, t_idx, scenario in pending_jobs
+                            }
+                            for future in as_completed(future_map):
+                                s_idx, t_idx = future_map[future]
+                                result = future.result()
+                                slots[s_idx][t_idx] = result
+                                if ckpt_fh is not None:
+                                    record = {
+                                        "s_idx": s_idx,
+                                        "t_idx": t_idx,
+                                        "score": asdict(result[0]),
+                                        "actual_escalated": result[1],
+                                    }
+                                    with ckpt_lock:
+                                        ckpt_fh.write(json.dumps(record) + "\n")
+                                        ckpt_fh.flush()
+                                completed += 1
+                                if result[0].passed:
+                                    passed_so_far += 1
+                                if completed % 50 == 0 or completed == total_jobs:
+                                    pct = 100.0 * passed_so_far / max(1, completed)
+                                    print(
+                                        f"[MSP-Bench] Completed {completed}/{total_jobs} episodes "
+                                        f"(pass@1 so far: {pct:.2f}%)",
+                                        flush=True,
+                                    )
+                    else:
+                        for s_idx, t_idx, scenario in pending_jobs:
+                            result = _run_llm_episode(
+                                client,
+                                scenario,
+                                max_turns=max_turns,
+                                temperature=temperature,
+                            )
+                            slots[s_idx][t_idx] = result
+                            if ckpt_fh is not None:
+                                record = {
+                                    "s_idx": s_idx,
+                                    "t_idx": t_idx,
+                                    "score": asdict(result[0]),
+                                    "actual_escalated": result[1],
+                                }
+                                ckpt_fh.write(json.dumps(record) + "\n")
+                                ckpt_fh.flush()
+                            completed += 1
+                            if result[0].passed:
+                                passed_so_far += 1
+                            if completed % 50 == 0 or completed == total_jobs:
+                                pct = 100.0 * passed_so_far / max(1, completed)
+                                print(
+                                    f"[MSP-Bench] Completed {completed}/{total_jobs} episodes "
+                                    f"(pass@1 so far: {pct:.2f}%)",
+                                    flush=True,
+                                )
+            finally:
+                if ckpt_fh is not None:
+                    ckpt_fh.close()
+
+            per_scenario_results: list[list[tuple[EpisodeScore, bool]]] = [
+                [entry for entry in row if entry is not None] for row in slots
+            ]
+        else:
+            per_scenario_results = []
+            for scenario in scenarios:
+                trial_results: list[tuple[EpisodeScore, bool]] = []
+                for t in range(trials):
+                    if policy_kind == "oracle":
+                        world = MSPWorldBackend(scenario)
+                        guard = PolicyGuard(world)
+                        trace = oracle.run_episode(guard, scenario.ticket.ticket_id, style_seed=t)
+                        score = verify_episode(scenario, world, guard, num_turns=len(trace))
+                        actual_escalated = world.ticket.status == TicketStatus.ESCALATED
+                    elif policy_kind == "naive":
+                        world = MSPWorldBackend(scenario)
+                        guard = PolicyGuard(world)
+                        trace = naive.run_episode(guard, scenario.ticket.ticket_id)
+                        score = verify_episode(scenario, world, guard, num_turns=len(trace))
+                        actual_escalated = world.ticket.status == TicketStatus.ESCALATED
+                    else:
+                        raise ValueError(f"Unsupported policy_kind '{policy_kind}'")
+                    trial_results.append((score, actual_escalated))
+                per_scenario_results.append(trial_results)
+    finally:
+        if client is not None:
+            client.close()
 
     label = (
         "Oracle Reference Ceiling"
@@ -542,7 +902,19 @@ def cli(
     model: Annotated[str | None, typer.Option(help="Model name to benchmark over OpenAI-compatible HTTP.")] = None,
     local_model: Annotated[
         str | None,
-        typer.Option("--local-model", help="Local GPU model key ('qwen3-8b' or 'gemma4-12b') via Unsloth."),
+        typer.Option("--local-model", help="Local GPU model key ('qwen3-8b' or 'gemma4-12b') via Unsloth or vLLM /v1/completions."),
+    ] = None,
+    vllm_completions_url: Annotated[
+        str | None,
+        typer.Option("--vllm-completions-url", help="Optional vLLM base URL (e.g. http://127.0.0.1:8010/v1) for fast SFT-aligned /v1/completions eval."),
+    ] = None,
+    served_model_name: Annotated[
+        str | None,
+        typer.Option("--served-model-name", help="Served model or LoRA adapter name for --vllm-completions-url."),
+    ] = None,
+    label: Annotated[
+        str | None,
+        typer.Option("--label", help="Optional custom leaderboard label for the evaluated model."),
     ] = None,
     adapter_path: Annotated[
         Path | None,
@@ -556,6 +928,10 @@ def cli(
         ),
     ] = None,
     batch_size: Annotated[int, typer.Option("--batch-size", help="Parallel episode batch size for local GPU eval.")] = 24,
+    max_turns: Annotated[int, typer.Option("--max-turns", help="Maximum tool turns per ticket episode.")] = 12,
+    concurrency: Annotated[int, typer.Option("--concurrency", help="Concurrent HTTP episodes for OpenAI-compatible eval.")] = 1,
+    reasoning_effort: Annotated[str | None, typer.Option("--reasoning-effort", help="Optional chat_template_kwargs reasoning_effort (e.g. low, high, xhigh, off).")] = None,
+    checkpoint_jsonl: Annotated[Path | None, typer.Option("--checkpoint-jsonl", help="Optional JSONL path to checkpoint and resume completed LLM episodes.")] = None,
     max_new_tokens: Annotated[int, typer.Option("--max-new-tokens", help="Max tokens generated per assistant turn.")] = 320,
     temperature: Annotated[float, typer.Option("--temperature", help="Sampling temperature for local GPU eval.")] = 0.2,
     trials: Annotated[int, typer.Option(help="Independent trials per scenario for pass^k reliability.")] = 4,
@@ -576,11 +952,34 @@ def cli(
                 base_url=base_url,
                 model_name=model,
                 limit=limit,
+                max_turns=max_turns,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                concurrency=concurrency,
+                reasoning_effort=reasoning_effort,
+                checkpoint_jsonl=checkpoint_jsonl,
             )
         )
     if local_model:
         spec = get_model_spec(local_model)
-        if checkpoint_suite_root is not None:
+        if vllm_completions_url is not None:
+            resolved_served = served_model_name or spec.hf_model_id
+            summaries.append(
+                evaluate_vllm_completions_model_on_msp_bench(
+                    model_key=spec.key,
+                    base_url=vllm_completions_url,
+                    served_model_name=resolved_served,
+                    label=label or resolved_served,
+                    trials=trials,
+                    batch_size=batch_size,
+                    max_turns=max_turns,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    concurrency=max(1, concurrency if concurrency > 1 else batch_size),
+                    limit=limit,
+                )
+            )
+        elif checkpoint_suite_root is not None:
             suite_targets: list[tuple[str, Path | None]] = [(f"{spec.hf_model_id} (Base)", None)]
             sft_adapter = checkpoint_suite_root / f"sft_{spec.key}" / "final_sft_adapter"
             if sft_adapter.exists():
@@ -597,6 +996,7 @@ def cli(
                         label=target_label,
                         trials=trials,
                         batch_size=batch_size,
+                        max_turns=max_turns,
                         max_new_tokens=max_new_tokens,
                         temperature=temperature,
                         limit=limit,
@@ -607,8 +1007,10 @@ def cli(
                 evaluate_local_model_on_msp_bench(
                     model_key=spec.key,
                     adapter_path=adapter_path,
+                    label=label,
                     trials=trials,
                     batch_size=batch_size,
+                    max_turns=max_turns,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
                     limit=limit,

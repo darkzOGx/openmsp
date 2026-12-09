@@ -1,0 +1,19 @@
+{
+  "stage": "sft",
+  "model_key": "qwen3-8b",
+  "hf_model_id": "Qwen/Qwen3-8B",
+  "license": "Apache-2.0",
+  "hardware_profile": "ampere_hopper_80gb_a100_h100",
+  "load_in_4bit": false,
+  "lora_r": 32,
+  "learning_rate": 0.0002,
+  "max_grad_norm": 1.0,
+  "max_steps": -1,
+  "max_hours": 48.0,
+  "resume_checkpoint": null,
+  "dataset_path": "/home/ubuntu/openmsp/data/artifacts/sft_train.jsonl",
+  "status": "COMPLETED",
+  "already_completed": true,
+  "handoff_ready": false,
+  "final_adapter_dir": "/home/ubuntu/checkpoints/sft_qwen3-8b/final_sft_adapter"
+}

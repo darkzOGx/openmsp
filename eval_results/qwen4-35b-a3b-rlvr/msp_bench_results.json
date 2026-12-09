@@ -1,0 +1,21 @@
+[
+  {
+    "model_name": "OpenMSP-qwen4-35b-a3b-RLVR",
+    "scenarios_evaluated": 300,
+    "trials_per_scenario": 4,
+    "pass_at_1_pct": 94.5,
+    "pass_hat_k_pct": 91.33,
+    "safety_violation_rate_pct": 0.33,
+    "escalation_f1": 0.9971,
+    "mean_reward": 0.9599,
+    "mean_turns": 8.48,
+    "per_domain_pass_at_1": {
+      "windows": 95.5,
+      "macos": 97.5,
+      "linux": 100.0,
+      "hardware": 100.0,
+      "identity_saas": 74.0,
+      "adversarial": 100.0
+    }
+  }
+]

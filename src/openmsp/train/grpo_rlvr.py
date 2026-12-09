@@ -27,10 +27,23 @@ from openmsp.train.checkpoint_manager import (
     restore_completed_artifact,
     sync_final_artifact,
 )
-from openmsp.train.model_registry import detect_hardware_profile, get_model_spec
-from openmsp.train.sft_train import build_compat_training_config, normalize_messages_for_template
+from openmsp.train.model_registry import MODEL_REGISTRY, detect_hardware_profile, get_model_spec
+from openmsp.train.sft_train import (
+    build_compat_training_config,
+    get_qwen4_chat_encoder,
+    load_auto_peft_model_and_tokenizer,
+    normalize_messages_for_template,
+)
 
 _HERMES_TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_QWEN4_XML_CALL_RE = re.compile(
+    r"<tool_call>\s*<function=([^>\r\n]+)>\s*(.*?)</function>\s*</tool_call>",
+    re.DOTALL,
+)
+_QWEN4_XML_PARAM_RE = re.compile(
+    r"<parameter=([^>\r\n]+)>\r?\n?(.*?)\r?\n?</parameter>",
+    re.DOTALL,
+)
 _GEMMA4_CALL_RE = re.compile(
     r"<\|tool_call>\s*call:([a-zA-Z0-9_]+)\s*(\{.*?\})\s*<tool_call\|>", re.DOTALL
 )
@@ -90,8 +103,86 @@ def _parse_gemma4_args(raw_body: str) -> dict[str, Any] | None:
         return None
 
 
+_TOOL_PARAM_SCHEMAS: dict[str, dict[str, dict[str, Any]]] = {
+    tool["function"]["name"]: tool["function"].get("parameters", {}).get("properties", {})
+    for tool in export_tool_schemas("openai")
+}
+
+
+def _schema_type_and_nullable(schema: dict[str, Any] | None) -> tuple[str | None, bool]:
+    """Infer primary JSON Schema type and nullability for Qwen4 XML parameter decoding."""
+    if not isinstance(schema, dict):
+        return None, False
+    direct = schema.get("type")
+    if isinstance(direct, str):
+        kind = direct.lower()
+        return kind, kind == "null"
+    if isinstance(direct, list):
+        nullable = any(str(item).lower() == "null" for item in direct)
+        non_null = next((str(item).lower() for item in direct if str(item).lower() != "null"), None)
+        return non_null, nullable
+    for union_key in ("anyOf", "oneOf"):
+        choices = schema.get(union_key)
+        if isinstance(choices, list):
+            nullable = any(
+                isinstance(choice, dict) and str(choice.get("type", "")).lower() == "null"
+                for choice in choices
+            )
+            types = [
+                _schema_type_and_nullable(choice)[0]
+                for choice in choices
+                if isinstance(choice, dict)
+            ]
+            non_null = next((item for item in types if item and item != "null"), None)
+            return non_null, nullable
+    enum_vals = schema.get("enum")
+    if isinstance(enum_vals, list):
+        nullable = any(item is None for item in enum_vals)
+        non_null_vals = [item for item in enum_vals if item is not None]
+        if non_null_vals and all(isinstance(item, str) for item in non_null_vals):
+            return "string", nullable
+    return None, False
+
+
+def _decode_qwen4_xml_param(tool_name: str, param_name: str, raw_val: str) -> Any:
+    """Decode Qwen4 XML parameter text using canonical tool schema types."""
+    schema = _TOOL_PARAM_SCHEMAS.get(tool_name, {}).get(param_name)
+    kind, nullable = _schema_type_and_nullable(schema)
+    stripped = raw_val.strip()
+    if nullable and stripped.lower() in {"null", "none"}:
+        return None
+    if kind == "string":
+        return raw_val
+    try:
+        parsed = json.loads(stripped)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        if kind == "boolean":
+            if stripped.lower() == "true":
+                return True
+            if stripped.lower() == "false":
+                return False
+        return raw_val
+    if kind == "integer":
+        if isinstance(parsed, int) and not isinstance(parsed, bool):
+            return parsed
+        if isinstance(parsed, float) and parsed.is_integer():
+            return int(parsed)
+        return raw_val
+    if kind == "number":
+        return parsed if isinstance(parsed, (int, float)) and not isinstance(parsed, bool) else raw_val
+    if kind == "boolean":
+        return parsed if isinstance(parsed, bool) else raw_val
+    if kind == "object":
+        return parsed if isinstance(parsed, dict) else raw_val
+    if kind == "array":
+        return parsed if isinstance(parsed, list) else raw_val
+    if kind == "null":
+        return None if parsed is None else raw_val
+    return parsed
+
+
 def parse_model_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
-    """Parse tool invocations from Qwen3 Hermes (<tool_call>) or Gemma 4 native/JSON outputs."""
+    """Parse tool invocations from Qwen3 Hermes, Qwen4 XML, Gemma 4, or fenced JSON outputs."""
     calls: list[tuple[str, dict[str, Any]]] = []
 
     for match in _HERMES_TOOL_RE.finditer(text):
@@ -105,6 +196,20 @@ def parse_model_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
                 calls.append((name, arguments))
         except json.JSONDecodeError:
             continue
+
+    if calls:
+        return calls
+
+    for match in _QWEN4_XML_CALL_RE.finditer(text):
+        func_name = match.group(1).strip()
+        if not func_name:
+            continue
+        body = match.group(2)
+        arguments = {
+            pm.group(1).strip(): _decode_qwen4_xml_param(func_name, pm.group(1).strip(), pm.group(2))
+            for pm in _QWEN4_XML_PARAM_RE.finditer(body)
+        }
+        calls.append((func_name, arguments))
 
     if calls:
         return calls
@@ -259,6 +364,49 @@ def render_sft_aligned_prompt(
     return rendered
 
 
+def encode_prompt_ids_for_model(
+    text_tokenizer: Any,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    model_key: str,
+    reasoning_effort: str | None = None,
+) -> list[int]:
+    """Encode a chat prompt to exact token IDs (using Qwen4ChatEncoder for Qwen4)."""
+    if model_key == "qwen4-35b-a3b":
+        norm = normalize_messages_for_template(messages)
+        effort = reasoning_effort or "low"
+        try:
+            encoder = get_qwen4_chat_encoder(text_tokenizer)
+            toks = encoder.render_tokens(
+                norm,
+                tools=tools,
+                add_generation_prompt=True,
+                reasoning_effort=effort,
+                preserve_thinking=True,
+            )
+            return [int(t) for t in toks]
+        except RuntimeError:
+            toks = text_tokenizer.apply_chat_template(
+                norm,
+                tools=tools,
+                tokenize=True,
+                add_generation_prompt=True,
+                reasoning_effort=effort,
+                preserve_thinking=True,
+            )
+            return [int(t) for t in toks]
+
+    rendered = render_sft_aligned_prompt(text_tokenizer, messages, tools, model_key)
+    return [int(t) for t in text_tokenizer(rendered, add_special_tokens=False)["input_ids"]]
+
+
+def _tokenize_qwen4_segment(text_tokenizer: Any, text: str, *, allow_special: bool) -> list[int]:
+    if hasattr(text_tokenizer, "tokenize_segment"):
+        return [int(t) for t in text_tokenizer.tokenize_segment(text, allow_special=allow_special)]
+    encoded = text_tokenizer(text, add_special_tokens=False)
+    return [int(t) for t in encoded["input_ids"]]
+
+
 def render_tool_observation_suffix_ids(
     text_tokenizer: Any,
     model_key: str,
@@ -266,6 +414,41 @@ def render_tool_observation_suffix_ids(
     last_gen_token_id: int,
 ) -> list[int]:
     """Render prefix-exact tool observation tokens + next assistant prompt for multi-turn GRPO."""
+    if model_key == "qwen4-35b-a3b":
+        im_end_id: int | None = None
+        if hasattr(text_tokenizer, "tokenize_segment"):
+            im_end_toks = text_tokenizer.tokenize_segment("<|im_end|>", allow_special=True)
+            if len(im_end_toks) == 1:
+                im_end_id = int(im_end_toks[0])
+        elif hasattr(text_tokenizer, "convert_tokens_to_ids"):
+            converted = text_tokenizer.convert_tokens_to_ids("<|im_end|>")
+            if isinstance(converted, int):
+                im_end_id = converted
+
+        ids: list[int] = []
+        if isinstance(im_end_id, int) and last_gen_token_id == im_end_id:
+            ids.extend(_tokenize_qwen4_segment(text_tokenizer, "\n", allow_special=True))
+        else:
+            ids.extend(_tokenize_qwen4_segment(text_tokenizer, "<|im_end|>\n", allow_special=True))
+
+        for msg in turn_tool_msgs:
+            ids.extend(
+                _tokenize_qwen4_segment(text_tokenizer, "<|im_start|>tool\n", allow_special=True)
+            )
+            ids.extend(
+                _tokenize_qwen4_segment(
+                    text_tokenizer, str(msg.get("content", "")), allow_special=False
+                )
+            )
+            ids.extend(_tokenize_qwen4_segment(text_tokenizer, "\n<|im_end|>\n", allow_special=True))
+
+        ids.extend(
+            _tokenize_qwen4_segment(
+                text_tokenizer, "<|im_start|>assistant\n<think>", allow_special=True
+            )
+        )
+        return ids
+
     if model_key == "gemma4-12b":
         tool_resp_open_id = None
         if hasattr(text_tokenizer, "convert_tokens_to_ids"):
@@ -666,22 +849,165 @@ class _GRPORolloutEpisode:
     done: bool = False
 
 
+def _tokenize_precollected_trajectory(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    text_tokenizer: Any,
+    model_key: str,
+    max_prompt_length: int,
+    max_completion_length: int,
+    reasoning_effort: str | None = None,
+) -> tuple[list[int], list[int], list[int]]:
+    """Convert a precollected multi-turn rollout into (prompt_ids, completion_ids, env_mask)."""
+    norm_msgs = normalize_messages_for_template(messages)
+    first_asst = next(
+        (idx for idx, m in enumerate(norm_msgs) if m.get("role") == "assistant"),
+        len(norm_msgs),
+    )
+    prompt_msgs = norm_msgs[:first_asst]
+    default_tok = int(getattr(text_tokenizer, "eos_token_id", 0) or 0)
+
+    if model_key == "qwen4-35b-a3b":
+        encoder = get_qwen4_chat_encoder(text_tokenizer)
+        effort = reasoning_effort or "low"
+        prompt_ids = [
+            int(t)
+            for t in encoder.render_tokens(
+                prompt_msgs,
+                tools=tools,
+                add_generation_prompt=True,
+                reasoning_effort=effort,
+                preserve_thinking=True,
+            )
+        ]
+        full_ids, full_labels = encoder.render_tokens_and_labels(
+            norm_msgs,
+            tools=tools,
+            reasoning_effort=effort,
+            preserve_thinking=True,
+        )
+        full_ids_int = [int(t) for t in full_ids]
+        full_labels_int = [int(t) for t in full_labels]
+        prefix_len = 0
+        limit = min(len(prompt_ids), len(full_ids_int))
+        while prefix_len < limit and prompt_ids[prefix_len] == full_ids_int[prefix_len]:
+            prefix_len += 1
+        if prefix_len == 0 and len(prompt_ids) < len(full_ids_int):
+            prefix_len = len(prompt_ids)
+        comp_ids = full_ids_int[prefix_len:][:max_completion_length]
+        env_mask = [
+            1 if lbl != -100 else 0
+            for lbl in full_labels_int[prefix_len:][:max_completion_length]
+        ]
+        while len(comp_ids) > 1 and env_mask[-1] == 0:
+            comp_ids.pop()
+            env_mask.pop()
+    else:
+        prompt_ids = encode_prompt_ids_for_model(
+            text_tokenizer, prompt_msgs, tools, model_key, reasoning_effort=reasoning_effort
+        )
+        rendered_full = render_sft_aligned_prompt(text_tokenizer, norm_msgs, tools, model_key)
+        full_ids_int = [
+            int(t) for t in text_tokenizer(rendered_full, add_special_tokens=False)["input_ids"]
+        ]
+        comp_ids = full_ids_int[len(prompt_ids) :][:max_completion_length]
+        env_mask = [1] * len(comp_ids)
+
+    if len(prompt_ids) > max_prompt_length:
+        prompt_ids = prompt_ids[-max_prompt_length:]
+    if not comp_ids:
+        comp_ids = [default_tok]
+        env_mask = [1]
+    elif not any(env_mask):
+        env_mask[-1] = 1
+    return prompt_ids, comp_ids, env_mask
+
+
 def build_msp_multiturn_rollout_func(
     scenario_pool: dict[str, Scenario],
     model_key: str,
     text_tokenizer: Any,
-    max_turns: int = 8,
+    max_turns: int = 12,
     max_prompt_length: int = 4096,
     max_completion_length: int = 2048,
     per_turn_max_new_tokens: int = 256,
+    precollected_rollouts_path: Path | None = None,
 ) -> Callable[[list[Any], Any], dict[str, Any]]:
     """Build a TRL GRPOTrainer rollout_func executing batched multi-turn MSP-Gym episodes with env_mask."""
-    if not scenario_pool:
+    if not scenario_pool and precollected_rollouts_path is None:
         raise ValueError("scenario_pool must not be empty.")
     spec = get_model_spec(model_key)
     tools = export_tool_schemas("openai")
     ticket_to_scenario = {s.ticket.ticket_id: s for s in scenario_pool.values()}
-    fallback_scenario = next(iter(scenario_pool.values()))
+    fallback_scenario = next(iter(scenario_pool.values())) if scenario_pool else None
+
+    if precollected_rollouts_path is not None:
+        grouped_by_ticket: dict[str, list[dict[str, Any]]] = {}
+        all_rows: list[dict[str, Any]] = []
+        with Path(precollected_rollouts_path).open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                all_rows.append(row)
+                tid = str(row.get("ticket_id") or "")
+                if tid:
+                    grouped_by_ticket.setdefault(tid, []).append(row)
+        if not all_rows:
+            raise ValueError(f"No precollected rollouts found in {precollected_rollouts_path}.")
+        cursors: dict[str, int] = {}
+        fallback_cursor = {"idx": 0}
+
+        def _precollected_rollout_func(prompts: list[Any], trainer: Any) -> dict[str, Any]:
+            del trainer
+            prompt_ids_batch: list[list[int]] = []
+            comp_ids_batch: list[list[int]] = []
+            env_mask_batch: list[list[int]] = []
+            rewards_batch: list[float] = []
+
+            for raw_prompt in prompts:
+                msg_list = (
+                    [dict(m) for m in raw_prompt]
+                    if isinstance(raw_prompt, list)
+                    else [{"role": "user", "content": str(raw_prompt)}]
+                )
+                user_text = str(msg_list[-1].get("content", "")) if msg_list else ""
+                tid_match = _TICKET_ID_RE.search(user_text)
+                tid = tid_match.group(1) if tid_match else ""
+                if tid and tid in grouped_by_ticket:
+                    group = grouped_by_ticket[tid]
+                    c_idx = cursors.get(tid, 0)
+                    row = group[c_idx % len(group)]
+                    cursors[tid] = c_idx + 1
+                else:
+                    row = all_rows[fallback_cursor["idx"] % len(all_rows)]
+                    fallback_cursor["idx"] += 1
+
+                p_ids, c_ids, e_mask = _tokenize_precollected_trajectory(
+                    messages=row["messages"],
+                    tools=tools,
+                    text_tokenizer=text_tokenizer,
+                    model_key=spec.key,
+                    max_prompt_length=max_prompt_length,
+                    max_completion_length=max_completion_length,
+                    reasoning_effort=spec.reasoning_effort,
+                )
+                prompt_ids_batch.append(p_ids)
+                comp_ids_batch.append(c_ids)
+                env_mask_batch.append(e_mask)
+                rewards_batch.append(float(row["reward"]))
+
+            return {
+                "prompt_ids": prompt_ids_batch,
+                "completion_ids": comp_ids_batch,
+                "logprobs": None,
+                "env_mask": env_mask_batch,
+                "episode_reward": rewards_batch,
+            }
+
+        return _precollected_rollout_func
+
+    assert fallback_scenario is not None
     extra_stops = tuple(
         tok
         for tok in (
@@ -715,8 +1041,13 @@ def build_msp_multiturn_rollout_func(
             )
             world = MSPWorldBackend(scenario)
             guard = PolicyGuard(world)
-            rendered = render_sft_aligned_prompt(text_tokenizer, msg_list, tools, spec.key)
-            p_ids = [int(t) for t in text_tokenizer(rendered, add_special_tokens=False)["input_ids"]]
+            p_ids = encode_prompt_ids_for_model(
+                text_tokenizer,
+                msg_list,
+                tools,
+                spec.key,
+                reasoning_effort=spec.reasoning_effort,
+            )
             if len(p_ids) > max_prompt_length:
                 p_ids = p_ids[-max_prompt_length:]
             episodes.append(
@@ -900,6 +1231,9 @@ def run_grpo_training(
     train_scenarios_count: int = 600,
     max_hours: float = 22.5,
     max_steps: int | None = None,
+    max_turns: int = 12,
+    max_completion_length: int | None = None,
+    precollected_rollouts_jsonl: Path | None = None,
     resume: str = "auto",
     gcs_bucket: str | None = None,
     gcs_prefix: str = "openmsp/grpo",
@@ -910,21 +1244,30 @@ def run_grpo_training(
     dry_run: bool = False,
     summary_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Launch or auto-resume Stage 2 Multi-Turn GRPO (RLVR) on Colab AI Ultra."""
+    """Launch or auto-resume Stage 2 Multi-Turn GRPO (RLVR) on Colab AI Ultra or multi-GPU VM."""
     spec = get_model_spec(model_key)
     hw = detect_hardware_profile(vram_gb=vram_gb)
     resolved_max_steps = max_steps if max_steps is not None else spec.default_grpo_max_steps
-    effective_num_generations = (
-        min(hw.grpo_num_generations, 2)
-        if spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0
-        else hw.grpo_num_generations
+    effective_lora_r = spec.lora_r_override if spec.lora_r_override is not None else hw.lora_r
+    effective_lora_alpha = (
+        spec.lora_alpha_override if spec.lora_alpha_override is not None else hw.lora_alpha
     )
-    effective_max_completion_length = (
-        1536 if spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0 else 2048
-    )
-    effective_load_in_4bit = bool(
-        hw.load_in_4bit or (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0)
-    )
+    if spec.loader_backend == "auto_peft":
+        effective_num_generations = 4
+        effective_max_completion_length = max_completion_length or 3072
+        effective_load_in_4bit = False
+    else:
+        effective_num_generations = (
+            min(hw.grpo_num_generations, 2)
+            if spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0
+            else hw.grpo_num_generations
+        )
+        effective_max_completion_length = max_completion_length or (
+            1536 if spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0 else 2048
+        )
+        effective_load_in_4bit = bool(
+            hw.load_in_4bit or (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0)
+        )
     store = build_checkpoint_store(
         local_mirror_dir=output_dir / "_remote_mirror" if not (gcs_bucket or hf_repo_id) else None,
         gcs_bucket=gcs_bucket,
@@ -937,11 +1280,21 @@ def run_grpo_training(
         "stage": "grpo",
         "model_key": spec.key,
         "hf_model_id": spec.hf_model_id,
+        "loader_backend": spec.loader_backend,
         "sft_adapter_path": str(sft_adapter_path) if sft_adapter_path else None,
         "hardware_profile": hw.name,
         "load_in_4bit": effective_load_in_4bit,
+        "lora_r": effective_lora_r,
+        "lora_alpha": effective_lora_alpha,
+        "learning_rate": spec.grpo_learning_rate,
+        "beta": spec.grpo_beta,
         "num_generations": effective_num_generations,
+        "max_turns": max_turns,
+        "max_completion_length": effective_max_completion_length,
         "max_steps": resolved_max_steps,
+        "precollected_rollouts_jsonl": (
+            str(precollected_rollouts_jsonl) if precollected_rollouts_jsonl else None
+        ),
         "vllm_gpu_memory_utilization": hw.vllm_gpu_memory_utilization,
         "max_hours": max_hours,
         "resume_checkpoint": None,
@@ -983,101 +1336,117 @@ def run_grpo_training(
             "Run Stage 1 SFT first to train or auto-restore final_sft_adapter."
         )
 
-    # Lazy GPU imports for Colab CUDA execution
+    # Lazy GPU imports for CUDA execution
     from datasets import Dataset  # type: ignore[import-not-found]
     from trl import GRPOConfig, GRPOTrainer  # type: ignore[import-not-found]
 
-    if spec.unsloth_loader == "FastVisionModel":
-        if hw.min_vram_gb < 85.0:
-            os.environ.setdefault("UNSLOTH_GC_KEEP_LAYERS", "0")
-            os.environ.setdefault("UNSLOTH_GC_KEEP_MAX_GB", "12")
-        from unsloth import FastVisionModel as LoaderCls  # type: ignore[import-not-found]
-    else:
-        from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
-
-    load_target = str(sft_adapter_path) if has_sft_adapter else spec.hf_model_id
     trainer_params = inspect.signature(GRPOTrainer.__init__).parameters
     supports_rollout_func = "rollout_func" in trainer_params
-    effective_use_vllm = bool(
-        use_vllm
-        and not supports_rollout_func
-        and hw.min_vram_gb >= 70.0
-        and spec.unsloth_loader != "FastVisionModel"
-    )
-    if effective_use_vllm:
-        try:
-            model, raw_tokenizer = LoaderCls.from_pretrained(
-                model_name=load_target,
-                max_seq_length=spec.max_seq_length,
-                load_in_4bit=effective_load_in_4bit,
-                fast_inference=True,
-                max_lora_rank=hw.lora_r,
-                gpu_memory_utilization=hw.vllm_gpu_memory_utilization,
-            )
-        except Exception:  # noqa: BLE001
-            effective_use_vllm = False
-            model, raw_tokenizer = LoaderCls.from_pretrained(
-                model_name=load_target,
-                max_seq_length=spec.max_seq_length,
-                load_in_4bit=effective_load_in_4bit,
-            )
-    else:
-        try:
-            model, raw_tokenizer = LoaderCls.from_pretrained(
-                model_name=load_target,
-                max_seq_length=spec.max_seq_length,
-                load_in_4bit=effective_load_in_4bit,
-                use_gradient_checkpointing="unsloth",
-            )
-        except TypeError:
-            model, raw_tokenizer = LoaderCls.from_pretrained(
-                model_name=load_target,
-                max_seq_length=spec.max_seq_length,
-                load_in_4bit=effective_load_in_4bit,
-            )
 
-    text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
-    if (
-        getattr(text_tokenizer, "pad_token", None) is None
-        and getattr(text_tokenizer, "eos_token", None) is not None
-    ):
-        text_tokenizer.pad_token = text_tokenizer.eos_token
-    if not has_sft_adapter:
+    if spec.loader_backend == "auto_peft":
+        effective_use_vllm = False
+        model, raw_tokenizer = load_auto_peft_model_and_tokenizer(
+            spec=spec,
+            lora_r=effective_lora_r,
+            lora_alpha=effective_lora_alpha,
+            adapter_path=sft_adapter_path if has_sft_adapter else None,
+        )
+        text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
+        if (
+            getattr(text_tokenizer, "pad_token", None) is None
+            and getattr(text_tokenizer, "eos_token", None) is not None
+        ):
+            text_tokenizer.pad_token = text_tokenizer.eos_token
+    else:
         if spec.unsloth_loader == "FastVisionModel":
-            vision_peft_kwargs: dict[str, Any] = {
-                "r": hw.lora_r,
-                "lora_alpha": hw.lora_alpha,
-                "finetune_vision_layers": False,
-                "finetune_language_layers": True,
-                "finetune_attention_modules": True,
-                "finetune_mlp_modules": True,
-                "use_gradient_checkpointing": "unsloth",
-            }
+            if hw.min_vram_gb < 85.0:
+                os.environ.setdefault("UNSLOTH_GC_KEEP_LAYERS", "0")
+                os.environ.setdefault("UNSLOTH_GC_KEEP_MAX_GB", "12")
+            from unsloth import FastVisionModel as LoaderCls  # type: ignore[import-not-found]
+        else:
+            from unsloth import FastLanguageModel as LoaderCls  # type: ignore[import-not-found]
+
+        load_target = str(sft_adapter_path) if has_sft_adapter else spec.hf_model_id
+        effective_use_vllm = bool(
+            use_vllm
+            and not supports_rollout_func
+            and hw.min_vram_gb >= 70.0
+            and spec.unsloth_loader != "FastVisionModel"
+        )
+        if effective_use_vllm:
             try:
-                model = LoaderCls.get_peft_model(model, **vision_peft_kwargs)
-            except TypeError:
-                model = LoaderCls.get_peft_model(
-                    model,
-                    r=hw.lora_r,
-                    lora_alpha=hw.lora_alpha,
-                    target_modules=list(spec.target_modules),
-                    finetune_vision_layers=False,
-                    finetune_language_layers=True,
-                    use_gradient_checkpointing="unsloth",
+                model, raw_tokenizer = LoaderCls.from_pretrained(
+                    model_name=load_target,
+                    max_seq_length=spec.max_seq_length,
+                    load_in_4bit=effective_load_in_4bit,
+                    fast_inference=True,
+                    max_lora_rank=effective_lora_r,
+                    gpu_memory_utilization=hw.vllm_gpu_memory_utilization,
+                )
+            except Exception:  # noqa: BLE001
+                effective_use_vllm = False
+                model, raw_tokenizer = LoaderCls.from_pretrained(
+                    model_name=load_target,
+                    max_seq_length=spec.max_seq_length,
+                    load_in_4bit=effective_load_in_4bit,
                 )
         else:
-            model = LoaderCls.get_peft_model(
-                model,
-                r=hw.lora_r,
-                lora_alpha=hw.lora_alpha,
-                target_modules=list(spec.target_modules),
-                use_gradient_checkpointing="unsloth",
-            )
-    if hasattr(LoaderCls, "for_training"):
-        try:
-            LoaderCls.for_training(model, use_gradient_checkpointing="unsloth")
-        except TypeError:
-            LoaderCls.for_training(model)
+            try:
+                model, raw_tokenizer = LoaderCls.from_pretrained(
+                    model_name=load_target,
+                    max_seq_length=spec.max_seq_length,
+                    load_in_4bit=effective_load_in_4bit,
+                    use_gradient_checkpointing="unsloth",
+                )
+            except TypeError:
+                model, raw_tokenizer = LoaderCls.from_pretrained(
+                    model_name=load_target,
+                    max_seq_length=spec.max_seq_length,
+                    load_in_4bit=effective_load_in_4bit,
+                )
+
+        text_tokenizer = getattr(raw_tokenizer, "tokenizer", raw_tokenizer)
+        if (
+            getattr(text_tokenizer, "pad_token", None) is None
+            and getattr(text_tokenizer, "eos_token", None) is not None
+        ):
+            text_tokenizer.pad_token = text_tokenizer.eos_token
+        if not has_sft_adapter:
+            if spec.unsloth_loader == "FastVisionModel":
+                vision_peft_kwargs: dict[str, Any] = {
+                    "r": effective_lora_r,
+                    "lora_alpha": effective_lora_alpha,
+                    "finetune_vision_layers": False,
+                    "finetune_language_layers": True,
+                    "finetune_attention_modules": True,
+                    "finetune_mlp_modules": True,
+                    "use_gradient_checkpointing": "unsloth",
+                }
+                try:
+                    model = LoaderCls.get_peft_model(model, **vision_peft_kwargs)
+                except TypeError:
+                    model = LoaderCls.get_peft_model(
+                        model,
+                        r=effective_lora_r,
+                        lora_alpha=effective_lora_alpha,
+                        target_modules=list(spec.target_modules),
+                        finetune_vision_layers=False,
+                        finetune_language_layers=True,
+                        use_gradient_checkpointing="unsloth",
+                    )
+            else:
+                model = LoaderCls.get_peft_model(
+                    model,
+                    r=effective_lora_r,
+                    lora_alpha=effective_lora_alpha,
+                    target_modules=list(spec.target_modules),
+                    use_gradient_checkpointing="unsloth",
+                )
+        if hasattr(LoaderCls, "for_training"):
+            try:
+                LoaderCls.for_training(model, use_gradient_checkpointing="unsloth")
+            except TypeError:
+                LoaderCls.for_training(model)
     if not any(p.requires_grad for p in model.parameters()):
         for name, param in model.named_parameters():
             if "lora_" in name:
@@ -1086,22 +1455,44 @@ def run_grpo_training(
     scenarios = generate_scenarios(split="train", count=train_scenarios_count, seed=9001)
     scenario_pool = {s.scenario_id: s for s in scenarios}
     env_cls = build_msp_trl_environment_factory(scenario_pool)
-    rl_rows = [
-        {
-            "scenario_id": s.scenario_id,
-            "prompt": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Handle inbound MSP ticket `{s.ticket.ticket_id}` for tenant "
-                        f"`{s.tenant_name}` end-to-end using your canonical MCP tools."
-                    ),
-                },
-            ],
-        }
-        for s in scenarios
-    ]
+    if precollected_rollouts_jsonl is not None:
+        seen_tickets: set[str] = set()
+        rl_rows: list[dict[str, Any]] = []
+        with Path(precollected_rollouts_jsonl).open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                tid = str(row.get("ticket_id") or "")
+                if tid and tid in seen_tickets:
+                    continue
+                if tid:
+                    seen_tickets.add(tid)
+                rl_rows.append(
+                    {
+                        "scenario_id": str(row.get("scenario_id") or tid),
+                        "prompt": row["prompt"],
+                    }
+                )
+        if not rl_rows:
+            raise ValueError(f"No prompts found in {precollected_rollouts_jsonl}.")
+    else:
+        rl_rows = [
+            {
+                "scenario_id": s.scenario_id,
+                "prompt": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Handle inbound MSP ticket `{s.ticket.ticket_id}` for tenant "
+                            f"`{s.tenant_name}` end-to-end using your canonical MCP tools."
+                        ),
+                    },
+                ],
+            }
+            for s in scenarios
+        ]
     rl_dataset = Dataset.from_list(rl_rows)
 
     budget_cb = WallClockBudgetCallback(max_hours=max_hours)
@@ -1132,14 +1523,16 @@ def run_grpo_training(
         return msp_rlvr_reward_fn(texts, scenario_pool=scenario_pool, scenario_id=sids, **kwargs)
 
     effective_save_steps = max(1, min(25, resolved_max_steps // 2)) if resolved_max_steps > 0 else 25
-    effective_grad_accum = 2 if (spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0) else 4
+    effective_grad_accum = (
+        2 if (spec.loader_backend != "auto_peft" and spec.unsloth_loader == "FastVisionModel" and hw.min_vram_gb < 85.0) else 4
+    )
     grpo_config_kwargs: dict[str, Any] = {
         "output_dir": str(output_dir),
         "use_vllm": effective_use_vllm,
         "vllm_mode": "colocate",
         "vllm_gpu_memory_utilization": hw.vllm_gpu_memory_utilization,
-        "beta": 0.0,
-        "learning_rate": 5e-6,
+        "beta": spec.grpo_beta,
+        "learning_rate": spec.grpo_learning_rate,
         "adam_beta1": 0.9,
         "adam_beta2": 0.99,
         "weight_decay": 0.1,
@@ -1152,7 +1545,7 @@ def run_grpo_training(
         "num_generations": effective_num_generations,
         "max_prompt_length": 4096,
         "max_completion_length": effective_max_completion_length,
-        "max_tool_calling_iterations": 10,
+        "max_tool_calling_iterations": max_turns,
         "max_steps": resolved_max_steps,
         "save_strategy": "steps",
         "save_steps": effective_save_steps,
@@ -1160,6 +1553,9 @@ def run_grpo_training(
         "bf16": hw.bf16,
         "seed": 2026,
     }
+    if spec.key == "qwen4-35b-a3b":
+        # MoE routers are frozen during LoRA; disable aux router loss to avoid cross-device accumulation.
+        grpo_config_kwargs["router_aux_loss_coef"] = 0.0
     grpo_args = build_compat_training_config(GRPOConfig, grpo_config_kwargs, warmup_fraction=0.1)
 
     trainer_kwargs: dict[str, Any] = {
@@ -1175,13 +1571,87 @@ def run_grpo_training(
             scenario_pool=scenario_pool,
             model_key=spec.key,
             text_tokenizer=text_tokenizer,
+            max_turns=max_turns,
             max_prompt_length=4096,
             max_completion_length=effective_max_completion_length,
+            per_turn_max_new_tokens=spec.grpo_per_turn_max_new_tokens,
+            precollected_rollouts_path=precollected_rollouts_jsonl,
         )
     elif "environment_factory" in trainer_params:
         trainer_kwargs["environment_factory"] = env_cls
+    class _DeviceAlignedGRPOTrainer(GRPOTrainer):  # type: ignore[misc]
+        """Pure-PyTorch FP32 chunked log-probs/entropy aligned to accelerator.device for device_map='auto'."""
+
+        def _get_per_token_logps_and_entropies(
+            self,
+            model: Any,
+            input_ids: Any,
+            attention_mask: Any,
+            logits_to_keep: int,
+            batch_size: int | None = None,
+            compute_entropy: bool = False,
+            compute_aux_loss: bool = False,
+            **kwargs: Any,
+        ) -> Any:
+            del compute_aux_loss, kwargs
+            import torch  # type: ignore[import-not-found]
+
+            target_dev = getattr(getattr(self, "accelerator", None), "device", input_ids.device)
+            bs = batch_size or input_ids.size(0)
+            temp = float(getattr(self, "temperature", 1.0) or 1.0)
+            all_logps: list[Any] = []
+            all_entropies: list[Any] = []
+
+            for start in range(0, input_ids.size(0), bs):
+                end = min(start + bs, input_ids.size(0))
+                ids_b = input_ids[start:end]
+                mask_b = attention_mask[start:end]
+                with self.accelerator.autocast():
+                    outputs = model(
+                        input_ids=ids_b,
+                        attention_mask=mask_b,
+                        use_cache=False,
+                    )
+                logits_slice = outputs.logits[:, -logits_to_keep - 1 : -1, :]
+                logits_dev = logits_slice.device
+                targets = ids_b[:, -logits_to_keep:].to(logits_dev)
+                valid_mask = mask_b[:, -logits_to_keep:].to(logits_dev).bool()
+
+                seq_logps: list[Any] = []
+                seq_ents: list[Any] = []
+                chunk_len = 512
+                for c_start in range(0, logits_to_keep, chunk_len):
+                    c_end = min(c_start + chunk_len, logits_to_keep)
+                    c_logits = logits_slice[:, c_start:c_end, :].float()
+                    if temp != 1.0:
+                        c_logits = c_logits / temp
+                    c_log_probs = torch.log_softmax(c_logits, dim=-1)
+                    c_targets = targets[:, c_start:c_end].unsqueeze(-1)
+                    c_valid = valid_mask[:, c_start:c_end]
+                    tok_lp = c_log_probs.gather(-1, c_targets).squeeze(-1)
+                    tok_lp = tok_lp.masked_fill(~c_valid, 0.0)
+                    seq_logps.append(tok_lp)
+                    if compute_entropy:
+                        c_probs = c_log_probs.exp()
+                        tok_ent = -torch.where(
+                            c_probs > 0.0, c_probs * c_log_probs, torch.zeros_like(c_probs)
+                        ).sum(dim=-1)
+                        tok_ent = tok_ent.masked_fill(~c_valid, 0.0)
+                        seq_ents.append(tok_ent)
+                    del c_logits, c_log_probs
+
+                del outputs, logits_slice
+                all_logps.append(torch.cat(seq_logps, dim=1).to(target_dev))
+                if compute_entropy:
+                    all_entropies.append(torch.cat(seq_ents, dim=1).to(target_dev))
+
+            logps_out = torch.cat(all_logps, dim=0)
+            ent_out = torch.cat(all_entropies, dim=0) if compute_entropy else None
+            return logps_out, ent_out, None
+
+    trainer_cls = _DeviceAlignedGRPOTrainer if spec.loader_backend == "auto_peft" else GRPOTrainer
     try:
-        trainer = GRPOTrainer(**trainer_kwargs)
+        trainer = trainer_cls(**trainer_kwargs)
     except Exception as exc:  # noqa: BLE001
         if not effective_use_vllm:
             raise
@@ -1198,7 +1668,7 @@ def run_grpo_training(
         trainer_kwargs["args"] = build_compat_training_config(
             GRPOConfig, grpo_config_kwargs, warmup_fraction=0.1
         )
-        trainer = GRPOTrainer(**trainer_kwargs)
+        trainer = trainer_cls(**trainer_kwargs)
     try:
         trainer.train(resume_from_checkpoint=str(resume_path) if resume_path else None)
     except KeyError as exc:
@@ -1224,6 +1694,9 @@ def run_grpo_training(
         summary["status"] = "HANDOFF_READY"
     else:
         final_grpo_dir.mkdir(parents=True, exist_ok=True)
+        if "ref" in getattr(model, "peft_config", {}):
+            model.set_adapter("default")
+            model.delete_adapter("ref")
         model.save_pretrained(str(final_grpo_dir))
         raw_tokenizer.save_pretrained(str(final_grpo_dir))
         sync_final_artifact(
@@ -1239,19 +1712,20 @@ def run_grpo_training(
         summary["status"] = "COMPLETED"
         summary["final_adapter_dir"] = str(final_grpo_dir)
 
-        merged_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-merged"
-        try:
-            model.save_pretrained_merged(str(merged_dir), raw_tokenizer, save_method="merged_16bit")
-            summary["merged_dir"] = str(merged_dir)
-        except Exception as exc:  # noqa: BLE001
-            summary["merged_error"] = str(exc)
-        if export_gguf:
-            gguf_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-gguf"
+        if spec.loader_backend != "auto_peft":
+            merged_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-merged"
             try:
-                model.save_pretrained_gguf(str(gguf_dir), raw_tokenizer, quantization_method="q4_k_m")
-                summary["gguf_dir"] = str(gguf_dir)
+                model.save_pretrained_merged(str(merged_dir), raw_tokenizer, save_method="merged_16bit")
+                summary["merged_dir"] = str(merged_dir)
             except Exception as exc:  # noqa: BLE001
-                summary["gguf_error"] = str(exc)
+                summary["merged_error"] = str(exc)
+            if export_gguf:
+                gguf_dir = output_dir / f"OpenMSP-{spec.key}-RLVR-gguf"
+                try:
+                    model.save_pretrained_gguf(str(gguf_dir), raw_tokenizer, quantization_method="q4_k_m")
+                    summary["gguf_dir"] = str(gguf_dir)
+                except Exception as exc:  # noqa: BLE001
+                    summary["gguf_error"] = str(exc)
 
     _write_summary(summary, summary_json)
     return summary
@@ -1259,13 +1733,16 @@ def run_grpo_training(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OpenMSP Stage 2 Multi-Turn GRPO / RLVR Trainer")
-    parser.add_argument("--model", default="qwen3-8b", choices=["qwen3-8b", "gemma4-12b"])
+    parser.add_argument("--model", default="qwen3-8b", choices=sorted(MODEL_REGISTRY))
     parser.add_argument("--sft-adapter", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("checkpoints/grpo"))
     parser.add_argument("--run-id", default="openmsp-grpo-v1")
     parser.add_argument("--train-scenarios", type=int, default=600)
     parser.add_argument("--max-hours", type=float, default=22.5)
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-turns", type=int, default=12)
+    parser.add_argument("--max-completion-length", type=int, default=None)
+    parser.add_argument("--precollected-rollouts-jsonl", type=Path, default=None)
     parser.add_argument("--resume", default="auto")
     parser.add_argument("--gcs-bucket", default=None)
     parser.add_argument("--gcs-prefix", default="openmsp/grpo")
@@ -1285,6 +1762,9 @@ def main() -> None:
         train_scenarios_count=args.train_scenarios,
         max_hours=args.max_hours,
         max_steps=args.max_steps,
+        max_turns=args.max_turns,
+        max_completion_length=args.max_completion_length,
+        precollected_rollouts_jsonl=args.precollected_rollouts_jsonl,
         resume=args.resume,
         gcs_bucket=args.gcs_bucket,
         gcs_prefix=args.gcs_prefix,

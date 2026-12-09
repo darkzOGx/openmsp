@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "openmsp"
 version = "0.1.0"
-description = "Open-source Apache 2.0 autonomous MSP helpdesk agent, canonical MCP policy layer, MSP-Bench stateful RLVR environment, and 24h-resilient Colab post-training pipeline."
+description = "Open-source Apache 2.0 autonomous MSP helpdesk agent, canonical 14-tool MCP policy layer, MSP-Bench stateful RLVR environment, and three-tier SFT + Online GRPO post-training suite."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.12,<3.14"
 authors = [{ name = "OpenMSP Contributors" }]
-keywords = ["mcp", "msp", "helpdesk", "rlvr", "grpo", "benchmark", "agent", "qwen3", "gemma4"]
+keywords = ["mcp", "msp", "helpdesk", "it-operations", "rlvr", "grpo", "sft", "benchmark", "agent", "qwen4", "qwen3", "gemma4", "moe", "fp8"]
 dependencies = [
     "pydantic>=2.9.0",
     "mcp>=1.2.0",
@@ -22,11 +22,18 @@ dependencies = [
     "google-cloud-storage>=2.18.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/darkzOGx/openmsp"
+Repository = "https://github.com/darkzOGx/openmsp"
+Documentation = "https://github.com/darkzOGx/openmsp/blob/main/media_pack/OPENMSP_RESEARCH_PAPER.md"
+"Hugging Face Models" = "https://huggingface.co/darkzOGx"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "ruff>=0.7.0",
+    "matplotlib>=3.9.0",
 ]
 train = [
     "torch>=2.5.0",
@@ -45,6 +52,10 @@ openmsp-mcp = "openmsp.adapters.mcp_server:main"
 openmsp-agent = "openmsp.runtime.agent_loop:main"
 openmsp-bench = "openmsp.eval.run_eval:main"
 openmsp-datagen = "openmsp.data.generate_sft:main"
+openmsp-train-sft = "openmsp.train.sft_train:main"
+openmsp-train-grpo = "openmsp.train.grpo_rlvr:main"
+openmsp-merge-qwen4-fp8 = "openmsp.train.qwen4_merge_fp8:main"
+openmsp-collect-qwen4-rlvr = "openmsp.train.qwen4_online_rlvr:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/openmsp"]
